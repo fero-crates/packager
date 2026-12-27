@@ -1,0 +1,45 @@
+//! End-to-end example demonstrating how to package an application into multiple installer formats.
+
+use image::{ColorType, Image, ImageFormat};
+use packager::prelude::*;
+
+fn main() {
+    // Create a simple 64x64 RGBA icon in memory.
+    let img = Image::from_rgba_fill(64, 64, ColorType::Rgba8, [45, 130, 220, 255]);
+    let icon_png = img.encode(ImageFormat::Png).unwrap();
+
+    let spec = PackageSpec::new(
+        "hello-fero",
+        "0.1.0",
+        b"#!/bin/sh\necho Hello Fero!\n".to_vec(),
+    )
+    .with_display_name("Hello Fero")
+    .with_identifier("com.example.hello-fero")
+    .with_description("Cross-platform desktop application packaged with pure Fero")
+    .with_gui(true)
+    .with_arch(TargetArch::host())
+    .with_icon_png(icon_png)
+    .add_resource("assets/readme.txt", b"Welcome to Hello Fero!\n".to_vec());
+
+    let formats = [
+        PackageFormat::Deb,
+        PackageFormat::Rpm,
+        PackageFormat::Dmg,
+        PackageFormat::Msi,
+    ];
+    for fmt in formats {
+        match Packager::build(&spec, fmt) {
+            Ok(artifact) => {
+                println!(
+                    "built {:<8} -> {} ({} bytes)",
+                    fmt.as_str(),
+                    artifact.filename,
+                    artifact.bytes.len()
+                );
+            }
+            Err(err) => {
+                eprintln!("failed to build {}: {}", fmt.as_str(), err);
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+//! Error types for application packaging and binary format encoding.
+
+use errors::Error;
+
+/// Error returned by packaging and archive operations.
+#[derive(Debug, Error)]
+pub enum PackageError {
+    /// Underlying I/O error.
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        std::io::Error,
+    ),
+    /// Invalid configuration or metadata in a [`crate::PackageSpec`].
+    #[error("invalid package specification: {0}")]
+    InvalidSpec(String),
+    /// The requested [`crate::PackageFormat`] is disabled via crate features.
+    #[error("package format `{0}` is not enabled in this build")]
+    UnsupportedFormat(String),
+    /// Invalid binary input (such as a malformed Mach-O, PE, ELF, or PNG).
+    #[error("invalid binary format: {0}")]
+    InvalidBinary(String),
+    /// Error while encoding an underlying archive or container format.
+    #[error("format encoding error: {0}")]
+    Format(String),
+}
+
+/// Convenience result alias using [`PackageError`].
+pub type Result<T> = std::result::Result<T, PackageError>;

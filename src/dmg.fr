@@ -1,0 +1,283 @@
+//! Pure-Fero macOS `.dmg` installer builder (`.app` bundle + `Info.plist` + `.icns` + ad-hoc
+//! Mach-O bundle code signing + HFS+ volume + UDIF UDZO disk image).
+
+use crypto::{
+    sha1::Sha1,
+    sha2::{Digest, Sha256},
+};
+use hfsplus::HfsPlusBuilder;
+use icns::IcnsImage;
+use macho_sign::{BundleHashes, MachoSigner};
+use udif::UdifImage;
+
+use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result};
+
+/// Builds a compressed macOS `.dmg` disk image from `spec`.
+///
+/// When `spec.gui` is `true`, the image contains `<DisplayName>.app` (with `Contents/Info.plist`,
+/// `Contents/MacOS/<binary>`, optional `Contents/Resources/AppIcon.icns`, bundled resources under
+/// `Contents/Resources/`, and `Contents/_CodeSignature/CodeResources` when ad-hoc signing is
+/// enabled for a 64-bit Mach-O binary).
+pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
+    spec.validate()?;
+
+    let vol_name = spec
+        .dmg
+        .volume_name
+        .as_deref()
+        .unwrap_or(&spec.display_name);
+    let mut hfs = HfsPlusBuilder::new(vol_name);
+
+    if spec.gui {
+        let app_root = format!("{}.app", spec.display_name);
+        let contents = format!("{app_root}/Contents");
+        let has_icon = spec.icon_png.is_some();
+
+        let plist_bytes = render_info_plist(spec, has_icon).into_bytes();
+
+        // Collect all bundle resource files (relative to `Contents/Resources/`).
+        let mut bundle_resources: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        if let Some(ref icon_png) = spec.icon_png {
+            let icns_bytes = IcnsImage::from_png(icon_png)
+                .and_then(|img| img.encode())
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+            bundle_resources.push(("AppIcon.icns".to_string(), 0o644, icns_bytes));
+        }
+        for res in &spec.resources {
+            bundle_resources.push((res.rel_path.clone(), res.mode, res.data.clone()));
+        }
+        bundle_resources.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let sign_macho = spec.dmg.adhoc_sign && MachoSigner::is_macho64(&spec.binary_data);
+        let (binary_bytes, code_resources_opt) = if sign_macho {
+            let cr_bytes = render_code_resources(&bundle_resources).into_bytes();
+            let info_digest = Sha256::digest(&plist_bytes);
+            let cr_digest = Sha256::digest(&cr_bytes);
+            let mut info_arr = [0u8; 32];
+            info_arr.copy_from_slice(&info_digest);
+            let mut cr_arr = [0u8; 32];
+            cr_arr.copy_from_slice(&cr_digest);
+            let hashes = BundleHashes {
+                info_plist_sha256: Some(info_arr),
+                resources_sha256: Some(cr_arr),
+            };
+            let signed =
+                MachoSigner::adhoc_sign_bundle(&spec.binary_data, &spec.identifier, &hashes)
+                    .map_err(|e| PackageError::InvalidBinary(e.to_string()))?;
+            (signed, Some(cr_bytes))
+        } else {
+            (spec.binary_data.clone(), None)
+        };
+
+        hfs.add_file(&format!("{contents}/Info.plist"), 0o644, plist_bytes)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        hfs.add_file(&format!("{contents}/PkgInfo"), 0o644, b"APPL????".to_vec())
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        hfs.add_file(
+            &format!("{contents}/MacOS/{}", spec.binary_name),
+            0o755,
+            binary_bytes,
+        )
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+
+        if let Some(cr_bytes) = code_resources_opt {
+            hfs.add_file(
+                &format!("{contents}/_CodeSignature/CodeResources"),
+                0o644,
+                cr_bytes,
+            )
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        }
+
+        for (rel, mode, data) in bundle_resources {
+            hfs.add_file(&format!("{contents}/Resources/{rel}"), mode, data)
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+        }
+
+        if spec.dmg.applications_symlink {
+            hfs.add_symlink("Applications", "/Applications")
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+        }
+    } else {
+        let binary_bytes = if spec.dmg.adhoc_sign && MachoSigner::is_macho64(&spec.binary_data) {
+            MachoSigner::adhoc_sign(&spec.binary_data, &spec.identifier)
+                .map_err(|e| PackageError::InvalidBinary(e.to_string()))?
+        } else {
+            spec.binary_data.clone()
+        };
+        hfs.add_file(&spec.binary_name, 0o755, binary_bytes)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        for res in &spec.resources {
+            hfs.add_file(&res.rel_path, res.mode, res.data.clone())
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+        }
+    }
+
+    let raw_hfs = hfs
+        .finish()
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    let dmg_bytes =
+        UdifImage::encode_dmg(&raw_hfs).map_err(|e| PackageError::Format(e.to_string()))?;
+
+    Ok(PackageArtifact {
+        format: PackageFormat::Dmg,
+        filename: spec.artifact_filename(PackageFormat::Dmg),
+        bytes: dmg_bytes,
+    })
+}
+
+/// Renders a standard macOS `Contents/Info.plist` for `spec`.
+pub fn render_info_plist(spec: &PackageSpec, has_icon: bool) -> String {
+    let min_ver = spec.dmg.min_system_version.as_deref().unwrap_or("11.0");
+    let disp = xml_escape(&spec.display_name);
+    let bin = xml_escape(&spec.binary_name);
+    let ident = xml_escape(&spec.identifier);
+    let ver = xml_escape(&spec.version);
+    let min_v = xml_escape(min_ver);
+
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    );
+    out.push_str("<plist version=\"1.0\">\n<dict>\n");
+    push_plist_kv(&mut out, "CFBundleDevelopmentRegion", "en");
+    push_plist_kv(&mut out, "CFBundleDisplayName", &disp);
+    push_plist_kv(&mut out, "CFBundleExecutable", &bin);
+    if has_icon {
+        push_plist_kv(&mut out, "CFBundleIconFile", "AppIcon");
+    }
+    push_plist_kv(&mut out, "CFBundleIdentifier", &ident);
+    push_plist_kv(&mut out, "CFBundleInfoDictionaryVersion", "6.0");
+    push_plist_kv(&mut out, "CFBundleName", &disp);
+    push_plist_kv(&mut out, "CFBundlePackageType", "APPL");
+    push_plist_kv(&mut out, "CFBundleShortVersionString", &ver);
+    push_plist_kv(&mut out, "CFBundleVersion", &ver);
+    push_plist_kv(&mut out, "LSMinimumSystemVersion", &min_v);
+    if let Some(ref cat) = spec.dmg.category {
+        push_plist_kv(&mut out, "LSApplicationCategoryType", &xml_escape(cat));
+    }
+    if let Some(ref copy) = spec.dmg.copyright {
+        push_plist_kv(&mut out, "NSHumanReadableCopyright", &xml_escape(copy));
+    }
+    for (k, v) in &spec.dmg.extra_plist {
+        push_plist_kv(&mut out, &xml_escape(k), &xml_escape(v));
+    }
+    out.push_str("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n");
+    out.push_str("</dict>\n</plist>\n");
+    out
+}
+
+/// Renders an Apple v2 `Contents/_CodeSignature/CodeResources` XML plist sealing all files under
+/// `Contents/Resources/`.
+fn render_code_resources(resources: &[(String, u32, Vec<u8>)]) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    );
+    out.push_str("<plist version=\"1.0\">\n<dict>\n");
+
+    // files (v1: SHA-1 digests keyed relative to Contents/)
+    out.push_str("\t<key>files</key>\n\t<dict>\n");
+    for (rel, _, data) in resources {
+        let sha1_b64 = encode_base64(&Sha1::digest(data));
+        out.push_str("\t\t<key>Resources/");
+        out.push_str(&xml_escape(rel));
+        out.push_str("</key>\n\t\t<data>\n\t\t");
+        out.push_str(&sha1_b64);
+        out.push_str("\n\t\t</data>\n");
+    }
+    out.push_str("\t</dict>\n");
+
+    // files2 (v2: SHA-256 digests keyed relative to Contents/)
+    out.push_str("\t<key>files2</key>\n\t<dict>\n");
+    for (rel, _, data) in resources {
+        let sha256_b64 = encode_base64(&Sha256::digest(data));
+        out.push_str("\t\t<key>Resources/");
+        out.push_str(&xml_escape(rel));
+        out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t");
+        out.push_str(&sha256_b64);
+        out.push_str("\n\t\t\t</data>\n\t\t</dict>\n");
+    }
+    out.push_str("\t</dict>\n");
+
+    // Standard Apple v1/v2 sealing rules
+    out.push_str("\t<key>rules</key>\n\t<dict>\n");
+    out.push_str("\t\t<key>^Resources/</key>\n\t\t<true/>\n");
+    out.push_str("\t\t<key>^Resources/.*\\.lproj/</key>\n\t\t<dict>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>1000</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/.*\\.lproj/locversion.plist$</key>\n\t\t<dict>\n\t\t\t<key>omit</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>1100</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/Base\\.lproj/</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>1010</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^version.plist$</key>\n\t\t<true/>\n");
+    out.push_str("\t</dict>\n");
+    out.push_str("\t<key>rules2</key>\n\t<dict>\n");
+    out.push_str("\t\t<key>.*\\.dSYM($|/)</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>11</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^(.*/)?\\.DS_Store$</key>\n\t\t<dict>\n\t\t\t<key>omit</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>2000</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/</key>\n\t\t<dict>\n\t\t\t<key>nested</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>10</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^.*</key>\n\t\t<true/>\n");
+    out.push_str("\t\t<key>^Info\\.plist$</key>\n\t\t<dict>\n\t\t\t<key>omit</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>20</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^PkgInfo$</key>\n\t\t<dict>\n\t\t\t<key>omit</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>20</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>20</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/.*\\.lproj/</key>\n\t\t<dict>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>1000</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/.*\\.lproj/locversion.plist$</key>\n\t\t<dict>\n\t\t\t<key>omit</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>1100</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^Resources/Base\\.lproj/</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>1010</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^[^/]+$</key>\n\t\t<dict>\n\t\t\t<key>nested</key>\n\t\t\t<true/>\n\t\t\t<key>weight</key>\n\t\t\t<real>10</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^embedded\\.provisionprofile$</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>20</real>\n\t\t</dict>\n");
+    out.push_str("\t\t<key>^version\\.plist$</key>\n\t\t<dict>\n\t\t\t<key>weight</key>\n\t\t\t<real>20</real>\n\t\t</dict>\n");
+    out.push_str("\t</dict>\n");
+
+    out.push_str("</dict>\n</plist>\n");
+    out
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn push_plist_kv(out: &mut String, key: &str, val: &str) {
+    out.push_str("\t<key>");
+    out.push_str(key);
+    out.push_str("</key>\n\t<string>");
+    out.push_str(val);
+    out.push_str("</string>\n");
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}

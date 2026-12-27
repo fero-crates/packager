@@ -1,0 +1,141 @@
+//! Pure-Fero Linux AppImage Type-2 builder (`AppDir` + `SquashFS v4` + Type-2 ELF runtime).
+
+use squashfs::SquashFsBuilder;
+
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, spec::sanitize_identifier,
+};
+
+/// Builds the SquashFS v4 `AppDir` payload for an AppImage without prepending a runtime ELF.
+pub fn build_appimage_squashfs(spec: &PackageSpec) -> Result<Vec<u8>> {
+    spec.validate()?;
+
+    let pkg_id = sanitize_identifier(&spec.package_name);
+    let mut sq = SquashFsBuilder::new();
+
+    let app_run_bytes = if let Some(ref custom) = spec.appimage.custom_apprun {
+        custom.clone()
+    } else {
+        let mut app_run = String::new();
+        app_run.push_str("#!/bin/sh\n");
+        app_run.push_str("HERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\n");
+        app_run.push_str("export APPDIR=\"$HERE\"\n");
+        app_run.push_str("export PATH=\"$HERE/usr/bin:$PATH\"\n");
+        app_run.push_str("exec \"$HERE/usr/bin/");
+        app_run.push_str(&spec.binary_name);
+        app_run.push_str("\" \"$@\"\n");
+        app_run.into_bytes()
+    };
+    sq.add_file("AppRun", 0o755, app_run_bytes)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+
+    let desktop = render_appimage_desktop(spec, &pkg_id);
+    sq.add_file(&format!("{pkg_id}.desktop"), 0o644, desktop.into_bytes())
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+
+    if let Some(ref icon_png) = spec.icon_png {
+        let png256 = crate::spec::resize_png_icon(icon_png, 256)?;
+        let icon_name = format!("{pkg_id}.png");
+        sq.add_file(&icon_name, 0o644, png256)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        sq.add_symlink(".DirIcon", &icon_name)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+    }
+
+    sq.add_file(
+        &format!("usr/bin/{}", spec.binary_name),
+        0o755,
+        spec.binary_data.clone(),
+    )
+    .map_err(|e| PackageError::Format(e.to_string()))?;
+
+    for res in &spec.resources {
+        sq.add_file(
+            &format!("usr/share/{pkg_id}/{}", res.rel_path),
+            res.mode,
+            res.data.clone(),
+        )
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    }
+
+    sq.finish().map_err(|e| PackageError::Format(e.to_string()))
+}
+
+/// Builds a complete Linux AppImage Type-2 executable (`runtime ELF + SquashFS v4`).
+///
+/// Requires `spec.appimage.runtime` to contain a valid ELF AppImage Type-2 runtime binary.
+/// The AppImage Type-2 magic bytes (`AI\x02` at ELF offset `8..11`) are ensured automatically.
+pub fn build_appimage(spec: &PackageSpec) -> Result<PackageArtifact> {
+    spec.validate()?;
+
+    let runtime_src = spec.appimage.runtime.as_deref().ok_or_else(|| {
+        PackageError::InvalidSpec(
+            "AppImage packaging requires `spec.appimage.runtime` (Type-2 ELF runtime bytes)"
+                .to_string(),
+        )
+    })?;
+    if runtime_src.len() < 64 || &runtime_src[0..4] != b"\x7fELF" {
+        return Err(PackageError::InvalidBinary(
+            "AppImage runtime must be a valid ELF binary starting with \\x7fELF".to_string(),
+        ));
+    }
+
+    let mut runtime = runtime_src.to_vec();
+    runtime[8] = b'A';
+    runtime[9] = b'I';
+    runtime[10] = 0x02;
+
+    let squashfs = build_appimage_squashfs(spec)?;
+
+    let mut out = Vec::with_capacity(runtime.len() + squashfs.len());
+    out.extend_from_slice(&runtime);
+    out.extend_from_slice(&squashfs);
+
+    Ok(PackageArtifact {
+        format: PackageFormat::AppImage,
+        filename: spec.artifact_filename(PackageFormat::AppImage),
+        bytes: out,
+    })
+}
+
+fn render_appimage_desktop(spec: &PackageSpec, icon_name: &str) -> String {
+    let cats = if spec.appimage.categories.is_empty() {
+        "Utility;".to_string()
+    } else {
+        let mut s = spec.appimage.categories.join(";");
+        if !s.ends_with(';') {
+            s.push(';');
+        }
+        s
+    };
+    let comment = if spec.description.is_empty() {
+        spec.display_name.as_str()
+    } else {
+        spec.description
+            .lines()
+            .next()
+            .unwrap_or_else(|| spec.display_name.as_str())
+    };
+    let terminal = if spec.gui { "false" } else { "true" };
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\nType=Application\nName=");
+    out.push_str(&spec.display_name);
+    out.push_str("\nComment=");
+    out.push_str(comment);
+    out.push_str("\nExec=");
+    out.push_str(&spec.binary_name);
+    out.push_str("\nIcon=");
+    out.push_str(icon_name);
+    out.push_str("\nTerminal=");
+    out.push_str(terminal);
+    out.push_str("\nCategories=");
+    out.push_str(&cats);
+    out.push('\n');
+    for (k, v) in &spec.appimage.extra_desktop_entries {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}

@@ -1,0 +1,58 @@
+use std::bench::{Bencher, black_box};
+
+use packager::{PackageFormat, PackageSpec, Packager, TargetArch};
+
+fn bench_spec() -> PackageSpec {
+    let binary = vec![0x90u8; 64 * 1024];
+    let asset = b"key=value; repeated resource payload for compression benchmark\n".repeat(512);
+    PackageSpec::new("bench-app", "0.1.0", binary)
+        .with_display_name("Bench App")
+        .with_identifier("com.example.bench-app")
+        .with_gui(true)
+        .with_arch(TargetArch::Aarch64)
+        .add_resource("data/assets.txt", asset)
+}
+
+#[cfg(feature = "deb")]
+#[bench]
+fn package_deb_64k(b: &mut Bencher) {
+    let spec = bench_spec();
+    b.set_bytes(spec.binary_data.len() as u64);
+    b.iter(|| {
+        let art = Packager::build(black_box(&spec), PackageFormat::Deb).unwrap();
+        black_box(art.bytes.len())
+    });
+}
+
+#[cfg(feature = "rpm")]
+#[bench]
+fn package_rpm_64k(b: &mut Bencher) {
+    let spec = bench_spec();
+    b.set_bytes(spec.binary_data.len() as u64);
+    b.iter(|| {
+        let art = Packager::build(black_box(&spec), PackageFormat::Rpm).unwrap();
+        black_box(art.bytes.len())
+    });
+}
+
+#[cfg(feature = "dmg")]
+#[bench]
+fn package_dmg_64k(b: &mut Bencher) {
+    let spec = bench_spec();
+    b.set_bytes(spec.binary_data.len() as u64);
+    b.iter(|| {
+        let art = Packager::build(black_box(&spec), PackageFormat::Dmg).unwrap();
+        black_box(art.bytes.len())
+    });
+}
+
+#[cfg(feature = "msi")]
+#[bench]
+fn package_msi_64k(b: &mut Bencher) {
+    let spec = bench_spec();
+    b.set_bytes(spec.binary_data.len() as u64);
+    b.iter(|| {
+        let art = Packager::build(black_box(&spec), PackageFormat::Msi).unwrap();
+        black_box(art.bytes.len())
+    });
+}

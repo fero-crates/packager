@@ -1,0 +1,48 @@
+[package]
+name = "packager"
+version = "0.1.0"
+description = "Pure-Fero cross-platform application packager supporting Windows MSI, macOS DMG, and Linux DEB, RPM, and AppImage"
+license = "MIT"
+repository = "https://github.com/fero-crates/packager"
+authors = ["Fero Contributors"]
+categories = ["development-tools", "encoding", "filesystem"]
+keywords = ["packager", "msi", "dmg", "deb", "rpm"]
+
+[dependencies]
+ar = { version = "0.1.0", optional = true }
+cab = { version = "0.1.0", optional = true }
+cfb = { version = "0.1.0", optional = true }
+compress = { version = "0.2.2", optional = true }
+cpio = { version = "0.1.0", optional = true }
+crypto = { version = "0.2.2", default-features = false, features = ["md5", "sha1", "sha2"], optional = true }
+errors = "0.1"
+hfsplus = { version = "0.1.0", optional = true }
+icns = { version = "0.1.0", optional = true }
+ico = { version = "0.1.0", optional = true }
+image = { version = "0.3.2", default-features = false, features = ["png"], optional = true }
+macho-sign = { version = "0.1.0", optional = true }
+pe-res = { version = "0.1.0", optional = true }
+squashfs = { version = "0.1.0", optional = true }
+tar = { version = "0.1.0", optional = true }
+udif = { version = "0.1.0", optional = true }
+
+[dev-dependencies]
+ar = "0.1.0"
+cfb = "0.1.0"
+compress = "0.2.2"
+image = { version = "0.3.2", default-features = false, features = ["png"] }
+macho-sign = "0.1.0"
+
+[example-dependencies]
+image = { version = "0.3.2", default-features = false, features = ["png"] }
+
+[features]
+default = ["deb", "rpm", "dmg", "appimage", "msi"]
+deb = ["dep:ar", "dep:tar", "dep:compress", "dep:crypto", "dep:image"]
+rpm = ["dep:cpio", "dep:compress", "dep:crypto", "dep:image"]
+dmg = ["dep:hfsplus", "dep:udif", "dep:icns", "dep:macho-sign", "dep:crypto"]
+appimage = ["dep:squashfs", "dep:image"]
+msi = ["dep:cfb", "dep:cab", "dep:crypto", "dep:ico", "dep:pe-res"]
+
+[doc]
+all-features = true

@@ -1,0 +1,483 @@
+//! Pure-Fero RPM v4 binary package builder (Lead + Signature Header + Main Header + gzip CPIO).
+
+use std::{collections::BTreeMap, io::Write};
+
+use compress::{Compression, write::GzEncoder};
+use cpio::CpioWriter;
+use crypto::{
+    md5::Md5,
+    sha1::Sha1,
+    sha2::{Digest, Sha256},
+};
+
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch,
+    spec::sanitize_identifier,
+};
+
+const RPM_INT16_TYPE: u32 = 3;
+const RPM_INT32_TYPE: u32 = 4;
+const RPM_STRING_TYPE: u32 = 6;
+const RPM_BIN_TYPE: u32 = 7;
+const RPM_STRING_ARRAY_TYPE: u32 = 8;
+
+const SIGTAG_SHA1: u32 = 269;
+const SIGTAG_SHA256: u32 = 273;
+const SIGTAG_SIZE: u32 = 1000;
+const SIGTAG_MD5: u32 = 1004;
+const SIGTAG_PAYLOADSIZE: u32 = 1007;
+
+const TAG_NAME: u32 = 1000;
+const TAG_VERSION: u32 = 1001;
+const TAG_RELEASE: u32 = 1002;
+const TAG_EPOCH: u32 = 1003;
+const TAG_SUMMARY: u32 = 1004;
+const TAG_DESCRIPTION: u32 = 1005;
+const TAG_BUILDTIME: u32 = 1006;
+const TAG_SIZE: u32 = 1009;
+const TAG_LICENSE: u32 = 1014;
+const TAG_PACKAGER: u32 = 1015;
+const TAG_GROUP: u32 = 1016;
+const TAG_URL: u32 = 1020;
+const TAG_OS: u32 = 1021;
+const TAG_ARCH: u32 = 1022;
+const TAG_PREIN: u32 = 1023;
+const TAG_POSTIN: u32 = 1024;
+const TAG_PREUN: u32 = 1025;
+const TAG_POSTUN: u32 = 1026;
+const TAG_FILESIZES: u32 = 1028;
+const TAG_FILEMODES: u32 = 1030;
+const TAG_FILERDEVS: u32 = 1033;
+const TAG_FILEMTIMES: u32 = 1034;
+const TAG_FILEDIGESTS: u32 = 1035;
+const TAG_FILELINKTOS: u32 = 1036;
+const TAG_FILEFLAGS: u32 = 1037;
+const TAG_FILEUSERNAME: u32 = 1039;
+const TAG_FILEGROUPNAME: u32 = 1040;
+const TAG_PROVIDENAME: u32 = 1047;
+const TAG_REQUIRENAME: u32 = 1049;
+const TAG_CONFLICTNAME: u32 = 1054;
+const TAG_PREINPROG: u32 = 1085;
+const TAG_POSTINPROG: u32 = 1086;
+const TAG_PREUNPROG: u32 = 1087;
+const TAG_POSTUNPROG: u32 = 1088;
+const TAG_OBSOLETENAME: u32 = 1090;
+const TAG_DIRINDEXES: u32 = 1116;
+const TAG_BASENAMES: u32 = 1117;
+const TAG_DIRNAMES: u32 = 1118;
+const TAG_PAYLOADFORMAT: u32 = 1124;
+const TAG_PAYLOADCOMPRESSOR: u32 = 1125;
+const TAG_PAYLOADFLAGS: u32 = 1126;
+const TAG_FILEDIGESTALGO: u32 = 5011;
+
+const PGP_HASHALGO_SHA256: u32 = 8;
+
+/// Builds a Red Hat / Fedora `.rpm` v4 binary package from `spec`.
+pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
+    spec.validate()?;
+
+    let pkg_id = sanitize_identifier(&spec.package_name);
+    let release = spec.rpm.release.as_deref().unwrap_or("1");
+    let group = spec.rpm.group.as_deref().unwrap_or("Applications/System");
+    let share_root = format!("/usr/share/{pkg_id}");
+
+    let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    files.push((
+        format!("/usr/bin/{}", spec.binary_name),
+        0o100755,
+        spec.binary_data.clone(),
+    ));
+    for res in &spec.resources {
+        files.push((
+            format!("{share_root}/{}", res.rel_path),
+            0o100000 | (res.mode & 0o7777),
+            res.data.clone(),
+        ));
+    }
+    if let Some(ref icon_png) = spec.icon_png {
+        let png256 = crate::spec::resize_png_icon(icon_png, 256)?;
+        files.push((
+            format!("/usr/share/icons/hicolor/256x256/apps/{pkg_id}.png"),
+            0o100644,
+            png256,
+        ));
+    }
+    if spec.gui {
+        let desktop = render_rpm_desktop(spec, &pkg_id);
+        files.push((
+            format!("/usr/share/applications/{pkg_id}.desktop"),
+            0o100644,
+            desktop.into_bytes(),
+        ));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut cpio_w = CpioWriter::new();
+    let mut dir_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut dir_names: Vec<String> = Vec::new();
+    let mut dir_indexes: Vec<u32> = Vec::with_capacity(files.len());
+    let mut base_names: Vec<String> = Vec::with_capacity(files.len());
+    let mut file_sizes: Vec<u32> = Vec::with_capacity(files.len());
+    let mut file_modes: Vec<u16> = Vec::with_capacity(files.len());
+    let mut file_rdevs: Vec<u16> = Vec::with_capacity(files.len());
+    let mut file_mtimes: Vec<u32> = Vec::with_capacity(files.len());
+    let mut file_digests: Vec<String> = Vec::with_capacity(files.len());
+    let mut file_linktos: Vec<String> = Vec::with_capacity(files.len());
+    let mut file_flags: Vec<u32> = Vec::with_capacity(files.len());
+    let mut file_users: Vec<String> = Vec::with_capacity(files.len());
+    let mut file_groups: Vec<String> = Vec::with_capacity(files.len());
+    let mut total_installed_size: u32 = 0;
+
+    for (abs_path, mode, data) in &files {
+        let cpio_path = format!(".{abs_path}");
+        cpio_w
+            .add_file(&cpio_path, *mode & 0o7777, data)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+
+        let (dir, base) = split_abs_path(abs_path);
+        let dir_idx = if let Some(&idx) = dir_map.get(dir) {
+            idx
+        } else {
+            let idx = dir_names.len() as u32;
+            dir_map.insert(dir.to_string(), idx);
+            dir_names.push(dir.to_string());
+            idx
+        };
+
+        dir_indexes.push(dir_idx);
+        base_names.push(base.to_string());
+        file_sizes.push(data.len() as u32);
+        file_modes.push(*mode as u16);
+        file_rdevs.push(0);
+        file_mtimes.push(0);
+        file_digests.push(hex_lower(&Sha256::digest(data)));
+        file_linktos.push(String::new());
+        file_flags.push(0);
+        file_users.push("root".to_string());
+        file_groups.push("root".to_string());
+        total_installed_size = total_installed_size.saturating_add(data.len() as u32);
+    }
+
+    let cpio_raw = cpio_w.finish();
+    let payload_uncompressed_len = cpio_raw.len() as u32;
+    let payload_gz = gzip_compress(&cpio_raw)?;
+
+    let summary = if spec.description.is_empty() {
+        spec.display_name.clone()
+    } else {
+        spec.description
+            .lines()
+            .next()
+            .unwrap_or(&spec.display_name)
+            .to_string()
+    };
+    let description = if spec.description.is_empty() {
+        spec.display_name.clone()
+    } else {
+        spec.description.clone()
+    };
+
+    let mut hdr = RpmHeaderBuilder::new();
+    hdr.add_string(TAG_NAME, &pkg_id);
+    hdr.add_string(TAG_VERSION, &spec.version);
+    hdr.add_string(TAG_RELEASE, release);
+    if let Some(epoch) = spec.rpm.epoch {
+        hdr.add_u32(TAG_EPOCH, epoch);
+    }
+    hdr.add_string(TAG_SUMMARY, &summary);
+    hdr.add_string(TAG_DESCRIPTION, &description);
+    hdr.add_u32(TAG_BUILDTIME, 0);
+    hdr.add_u32(TAG_SIZE, total_installed_size);
+    hdr.add_string(TAG_LICENSE, &spec.license);
+    if let Some(ref packager) = spec.rpm.packager {
+        hdr.add_string(TAG_PACKAGER, packager);
+    }
+    hdr.add_string(TAG_GROUP, group);
+    if let Some(ref url) = spec.homepage {
+        hdr.add_string(TAG_URL, url);
+    }
+    hdr.add_string(TAG_OS, "linux");
+    hdr.add_string(TAG_ARCH, spec.arch.rpm_arch());
+    if let Some(ref s) = spec.rpm.pre_install {
+        hdr.add_string(TAG_PREIN, s);
+        hdr.add_string(TAG_PREINPROG, "/bin/sh");
+    }
+    if let Some(ref s) = spec.rpm.post_install {
+        hdr.add_string(TAG_POSTIN, s);
+        hdr.add_string(TAG_POSTINPROG, "/bin/sh");
+    }
+    if let Some(ref s) = spec.rpm.pre_uninstall {
+        hdr.add_string(TAG_PREUN, s);
+        hdr.add_string(TAG_PREUNPROG, "/bin/sh");
+    }
+    if let Some(ref s) = spec.rpm.post_uninstall {
+        hdr.add_string(TAG_POSTUN, s);
+        hdr.add_string(TAG_POSTUNPROG, "/bin/sh");
+    }
+    hdr.add_u32_array(TAG_FILESIZES, &file_sizes);
+    hdr.add_u16_array(TAG_FILEMODES, &file_modes);
+    hdr.add_u16_array(TAG_FILERDEVS, &file_rdevs);
+    hdr.add_u32_array(TAG_FILEMTIMES, &file_mtimes);
+    hdr.add_string_array(TAG_FILEDIGESTS, &file_digests);
+    hdr.add_string_array(TAG_FILELINKTOS, &file_linktos);
+    hdr.add_u32_array(TAG_FILEFLAGS, &file_flags);
+    hdr.add_string_array(TAG_FILEUSERNAME, &file_users);
+    hdr.add_string_array(TAG_FILEGROUPNAME, &file_groups);
+    if !spec.rpm.provides.is_empty() {
+        hdr.add_string_array(TAG_PROVIDENAME, &spec.rpm.provides);
+    }
+    if !spec.rpm.requires.is_empty() {
+        hdr.add_string_array(TAG_REQUIRENAME, &spec.rpm.requires);
+    }
+    if !spec.rpm.conflicts.is_empty() {
+        hdr.add_string_array(TAG_CONFLICTNAME, &spec.rpm.conflicts);
+    }
+    if !spec.rpm.obsoletes.is_empty() {
+        hdr.add_string_array(TAG_OBSOLETENAME, &spec.rpm.obsoletes);
+    }
+    hdr.add_u32_array(TAG_DIRINDEXES, &dir_indexes);
+    hdr.add_string_array(TAG_BASENAMES, &base_names);
+    hdr.add_string_array(TAG_DIRNAMES, &dir_names);
+    hdr.add_string(TAG_PAYLOADFORMAT, "cpio");
+    hdr.add_string(TAG_PAYLOADCOMPRESSOR, "gzip");
+    hdr.add_string(TAG_PAYLOADFLAGS, "6");
+    hdr.add_u32(TAG_FILEDIGESTALGO, PGP_HASHALGO_SHA256);
+
+    let main_header = hdr.finish();
+
+    let header_sha1 = hex_lower(&Sha1::digest(&main_header));
+    let header_sha256 = hex_lower(&Sha256::digest(&main_header));
+    let mut md5 = Md5::new();
+    md5.update(&main_header);
+    md5.update(&payload_gz);
+    let header_payload_md5 = md5.finalize();
+    let combined_size = (main_header.len() + payload_gz.len()) as u32;
+
+    let mut sig = RpmHeaderBuilder::new();
+    sig.add_string(SIGTAG_SHA1, &header_sha1);
+    sig.add_string(SIGTAG_SHA256, &header_sha256);
+    sig.add_u32(SIGTAG_SIZE, combined_size);
+    sig.add_bin(SIGTAG_MD5, &header_payload_md5);
+    sig.add_u32(SIGTAG_PAYLOADSIZE, payload_uncompressed_len);
+    let mut sig_header = sig.finish();
+    let sig_rem = sig_header.len() % 8;
+    if sig_rem != 0 {
+        sig_header.resize(sig_header.len() + (8 - sig_rem), 0);
+    }
+
+    let lead = build_rpm_lead(&format!("{pkg_id}-{}-{release}", spec.version), spec.arch);
+
+    let mut out =
+        Vec::with_capacity(lead.len() + sig_header.len() + main_header.len() + payload_gz.len());
+    out.extend_from_slice(&lead);
+    out.extend_from_slice(&sig_header);
+    out.extend_from_slice(&main_header);
+    out.extend_from_slice(&payload_gz);
+
+    Ok(PackageArtifact {
+        format: PackageFormat::Rpm,
+        filename: spec.artifact_filename(PackageFormat::Rpm),
+        bytes: out,
+    })
+}
+
+fn build_rpm_lead(name_ver_rel: &str, arch: TargetArch) -> [u8; 96] {
+    let mut lead = [0u8; 96];
+    lead[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+    lead[4] = 3;
+    lead[5] = 0;
+    lead[6..8].copy_from_slice(&0u16.to_be_bytes());
+    let archnum: u16 = match arch {
+        TargetArch::X86_64 => 1,
+        TargetArch::Aarch64 => 19,
+    };
+    lead[8..10].copy_from_slice(&archnum.to_be_bytes());
+    let nb = name_ver_rel.as_bytes();
+    let copy_len = nb.len().min(65);
+    lead[10..10 + copy_len].copy_from_slice(&nb[..copy_len]);
+    lead[76..78].copy_from_slice(&1u16.to_be_bytes());
+    lead[78..80].copy_from_slice(&5u16.to_be_bytes());
+    lead
+}
+
+struct RpmTagEntry {
+    tag: u32,
+    ty: u32,
+    count: u32,
+    align: usize,
+    data: Vec<u8>,
+}
+
+struct RpmHeaderBuilder {
+    entries: Vec<RpmTagEntry>,
+}
+
+impl RpmHeaderBuilder {
+    fn new() -> RpmHeaderBuilder {
+        RpmHeaderBuilder {
+            entries: Vec::new(),
+        }
+    }
+
+    fn add_u32(&mut self, tag: u32, val: u32) {
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_INT32_TYPE,
+            count: 1,
+            align: 4,
+            data: val.to_be_bytes().to_vec(),
+        });
+    }
+
+    fn add_u32_array(&mut self, tag: u32, vals: &[u32]) {
+        let mut data = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            data.extend_from_slice(&v.to_be_bytes());
+        }
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_INT32_TYPE,
+            count: vals.len() as u32,
+            align: 4,
+            data,
+        });
+    }
+
+    fn add_u16_array(&mut self, tag: u32, vals: &[u16]) {
+        let mut data = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            data.extend_from_slice(&v.to_be_bytes());
+        }
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_INT16_TYPE,
+            count: vals.len() as u32,
+            align: 2,
+            data,
+        });
+    }
+
+    fn add_string(&mut self, tag: u32, val: &str) {
+        let mut data = val.as_bytes().to_vec();
+        data.push(0);
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_STRING_TYPE,
+            count: 1,
+            align: 1,
+            data,
+        });
+    }
+
+    fn add_string_array(&mut self, tag: u32, vals: &[String]) {
+        let mut data = Vec::new();
+        for s in vals {
+            data.extend_from_slice(s.as_bytes());
+            data.push(0);
+        }
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_STRING_ARRAY_TYPE,
+            count: vals.len() as u32,
+            align: 1,
+            data,
+        });
+    }
+
+    fn add_bin(&mut self, tag: u32, bytes: &[u8]) {
+        self.entries.push(RpmTagEntry {
+            tag,
+            ty: RPM_BIN_TYPE,
+            count: bytes.len() as u32,
+            align: 1,
+            data: bytes.to_vec(),
+        });
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.entries.sort_by_key(|e| e.tag);
+        let mut store = Vec::new();
+        let mut index = Vec::with_capacity(self.entries.len() * 16);
+
+        for entry in &self.entries {
+            if entry.align > 1 {
+                let rem = store.len() % entry.align;
+                if rem != 0 {
+                    store.resize(store.len() + (entry.align - rem), 0);
+                }
+            }
+            let offset = store.len() as u32;
+            store.extend_from_slice(&entry.data);
+
+            index.extend_from_slice(&entry.tag.to_be_bytes());
+            index.extend_from_slice(&entry.ty.to_be_bytes());
+            index.extend_from_slice(&offset.to_be_bytes());
+            index.extend_from_slice(&entry.count.to_be_bytes());
+        }
+
+        let mut out = Vec::with_capacity(16 + index.len() + store.len());
+        out.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        out.extend_from_slice(&index);
+        out.extend_from_slice(&store);
+        out
+    }
+}
+
+fn split_abs_path(path: &str) -> (&str, &str) {
+    path.rfind('/')
+        .map_or(("/", path), |idx| (&path[..=idx], &path[idx + 1..]))
+}
+
+fn render_rpm_desktop(spec: &PackageSpec, icon_name: &str) -> String {
+    let cats = if spec.rpm.categories.is_empty() {
+        "Utility;".to_string()
+    } else {
+        let mut s = spec.rpm.categories.join(";");
+        if !s.ends_with(';') {
+            s.push(';');
+        }
+        s
+    };
+    let comment = if spec.description.is_empty() {
+        spec.display_name.as_str()
+    } else {
+        spec.description
+            .lines()
+            .next()
+            .unwrap_or_else(|| spec.display_name.as_str())
+    };
+    let terminal = if spec.gui { "false" } else { "true" };
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\nType=Application\nName=");
+    out.push_str(&spec.display_name);
+    out.push_str("\nComment=");
+    out.push_str(comment);
+    out.push_str("\nExec=");
+    out.push_str(&spec.binary_name);
+    out.push_str("\nIcon=");
+    out.push_str(icon_name);
+    out.push_str("\nTerminal=");
+    out.push_str(terminal);
+    out.push_str("\nCategories=");
+    out.push_str(&cats);
+    out.push('\n');
+    out
+}
+
+fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data)?;
+    enc.finish().map_err(PackageError::Io)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

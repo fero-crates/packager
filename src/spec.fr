@@ -1,0 +1,1066 @@
+//! Package specification types shared across all installer formats.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use crate::{PackageError, Result};
+
+/// Target operating system for the packaged application.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetOs {
+    /// Windows (`msi`).
+    Windows,
+    /// macOS (`dmg`).
+    MacOs,
+    /// Linux (`deb`, `rpm`, `appimage`).
+    Linux,
+}
+
+impl TargetOs {
+    /// Returns the host operating system of the current build.
+    pub fn host() -> TargetOs {
+        host_os()
+    }
+
+    /// Lowercase canonical identifier (`"windows"`, `"macos"`, or `"linux"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TargetOs::Windows => "windows",
+            TargetOs::MacOs => "macos",
+            TargetOs::Linux => "linux",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn host_os() -> TargetOs {
+    TargetOs::MacOs
+}
+
+#[cfg(target_os = "windows")]
+fn host_os() -> TargetOs {
+    TargetOs::Windows
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn host_os() -> TargetOs {
+    TargetOs::Linux
+}
+
+/// Target CPU architecture for the packaged application.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    /// 64-bit x86 (`x86_64` / `amd64`).
+    X86_64,
+    /// 64-bit ARM (`aarch64` / `arm64`).
+    Aarch64,
+}
+
+impl TargetArch {
+    /// Returns the host CPU architecture of the current build.
+    pub fn host() -> TargetArch {
+        host_arch()
+    }
+
+    /// Debian architecture label (`"amd64"` or `"arm64"`).
+    pub fn deb_arch(&self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "amd64",
+            TargetArch::Aarch64 => "arm64",
+        }
+    }
+
+    /// RPM architecture label (`"x86_64"` or `"aarch64"`).
+    pub fn rpm_arch(&self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "x86_64",
+            TargetArch::Aarch64 => "aarch64",
+        }
+    }
+
+    /// MSI summary template architecture (`"x64"` or `"Arm64"`).
+    pub fn msi_arch(&self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "x64",
+            TargetArch::Aarch64 => "Arm64",
+        }
+    }
+
+    /// Canonical lowercase architecture string (`"x86_64"` or `"aarch64"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "x86_64",
+            TargetArch::Aarch64 => "aarch64",
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_arch() -> TargetArch {
+    TargetArch::Aarch64
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn host_arch() -> TargetArch {
+    TargetArch::X86_64
+}
+
+/// Output installer format supported by [`crate::Packager`].
+///
+/// All variants are always defined to preserve additive feature unification.
+/// Attempting to build a format whose corresponding feature is disabled returns
+/// [`PackageError::UnsupportedFormat`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PackageFormat {
+    /// Windows Installer package (`.msi`).
+    Msi,
+    /// macOS compressed disk image (`.dmg`) wrapping a `.app` bundle.
+    Dmg,
+    /// Debian/Ubuntu package (`.deb`).
+    Deb,
+    /// Red Hat / Fedora package (`.rpm`).
+    Rpm,
+    /// Linux portable AppImage Type 2 (`.AppImage`).
+    AppImage,
+}
+
+impl PackageFormat {
+    /// Lowercase canonical format name (`"msi"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PackageFormat::Msi => "msi",
+            PackageFormat::Dmg => "dmg",
+            PackageFormat::Deb => "deb",
+            PackageFormat::Rpm => "rpm",
+            PackageFormat::AppImage => "appimage",
+        }
+    }
+
+    /// Standard file extension without leading dot.
+    pub fn extension(&self) -> &'static str {
+        match self {
+            PackageFormat::Msi => "msi",
+            PackageFormat::Dmg => "dmg",
+            PackageFormat::Deb => "deb",
+            PackageFormat::Rpm => "rpm",
+            PackageFormat::AppImage => "AppImage",
+        }
+    }
+
+    /// Target OS associated with this installer format.
+    pub fn target_os(&self) -> TargetOs {
+        match self {
+            PackageFormat::Msi => TargetOs::Windows,
+            PackageFormat::Dmg => TargetOs::MacOs,
+            PackageFormat::Deb | PackageFormat::Rpm | PackageFormat::AppImage => TargetOs::Linux,
+        }
+    }
+
+    /// Parses a format name case-insensitively.
+    pub fn parse(s: &str) -> Result<PackageFormat> {
+        match s.to_ascii_lowercase().as_str() {
+            "msi" => Ok(PackageFormat::Msi),
+            "dmg" => Ok(PackageFormat::Dmg),
+            "deb" => Ok(PackageFormat::Deb),
+            "rpm" => Ok(PackageFormat::Rpm),
+            "appimage" => Ok(PackageFormat::AppImage),
+            other => Err(PackageError::InvalidSpec(
+                format!(
+                "unknown package format `{other}` (expected one of: msi, dmg, deb, rpm, appimage)"
+            ),
+            )),
+        }
+    }
+}
+
+/// A single file entry to include inside a packaged application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceFile {
+    /// Relative destination path using forward slashes (e.g. `"mods/base/data.json5"`).
+    pub rel_path: String,
+    /// File contents.
+    pub data: Vec<u8>,
+    /// Unix permission bits (`0o644` for regular files or `0o755` for executables).
+    pub mode: u32,
+}
+
+impl ResourceFile {
+    /// Creates a regular resource file (`0o644`) with normalized forward-slash path.
+    pub fn new(rel_path: &str, data: Vec<u8>) -> ResourceFile {
+        ResourceFile {
+            rel_path: normalize_rel_path(rel_path),
+            data,
+            mode: 0o644,
+        }
+    }
+
+    /// Creates an executable resource file (`0o755`).
+    pub fn executable(rel_path: &str, data: Vec<u8>) -> ResourceFile {
+        ResourceFile {
+            rel_path: normalize_rel_path(rel_path),
+            data,
+            mode: 0o755,
+        }
+    }
+}
+
+/// Optional macOS `.dmg` customization settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmgOptions {
+    /// Mounted disk volume name (defaults to `PackageSpec::display_name`).
+    pub volume_name: Option<String>,
+    /// Minimum macOS version for `LSMinimumSystemVersion` (defaults to `"11.0"`).
+    pub min_system_version: Option<String>,
+    /// Whether to apply pure-Fero Mach-O ad-hoc signing to the main binary (defaults to `true`).
+    pub adhoc_sign: bool,
+    /// Whether to include a symlink to `/Applications` at the root of the disk image.
+    pub applications_symlink: bool,
+    /// Optional `LSApplicationCategoryType` (e.g. `"public.app-category.games"`).
+    pub category: Option<String>,
+    /// Optional `NSHumanReadableCopyright` string.
+    pub copyright: Option<String>,
+    /// Additional string key-value entries written into `Contents/Info.plist`.
+    pub extra_plist: BTreeMap<String, String>,
+}
+
+impl Default for DmgOptions {
+    fn default() -> DmgOptions {
+        DmgOptions::standard()
+    }
+}
+
+impl DmgOptions {
+    /// Creates default DMG options (`adhoc_sign = true`, `applications_symlink = true`).
+    pub fn standard() -> DmgOptions {
+        DmgOptions {
+            volume_name: None,
+            min_system_version: None,
+            adhoc_sign: true,
+            applications_symlink: true,
+            category: None,
+            copyright: None,
+            extra_plist: BTreeMap::new(),
+        }
+    }
+
+    /// Sets the mounted disk volume name.
+    pub fn with_volume_name(mut self, name: &str) -> DmgOptions {
+        self.volume_name = Some(name.to_string());
+        self
+    }
+
+    /// Sets `LSMinimumSystemVersion` (e.g. `"12.0"`).
+    pub fn with_min_system_version(mut self, version: &str) -> DmgOptions {
+        self.min_system_version = Some(version.to_string());
+        self
+    }
+
+    /// Enables or disables pure-Fero Mach-O ad-hoc code signing.
+    pub fn with_adhoc_sign(mut self, enabled: bool) -> DmgOptions {
+        self.adhoc_sign = enabled;
+        self
+    }
+
+    /// Controls whether an `/Applications` drag-install symlink is created at volume root.
+    pub fn with_applications_symlink(mut self, enabled: bool) -> DmgOptions {
+        self.applications_symlink = enabled;
+        self
+    }
+
+    /// Sets `LSApplicationCategoryType` (e.g. `"public.app-category.games"`).
+    pub fn with_category(mut self, category: &str) -> DmgOptions {
+        self.category = Some(category.to_string());
+        self
+    }
+
+    /// Sets `NSHumanReadableCopyright`.
+    pub fn with_copyright(mut self, copyright: &str) -> DmgOptions {
+        self.copyright = Some(copyright.to_string());
+        self
+    }
+
+    /// Inserts an extra string key-value entry into `Contents/Info.plist`.
+    pub fn with_plist_entry(mut self, key: &str, value: &str) -> DmgOptions {
+        self.extra_plist.insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+/// Optional Windows `.msi` customization settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MsiOptions {
+    /// Optional explicit UpgradeCode GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`).
+    /// When omitted, a deterministic UUIDv5 is derived from `PackageSpec::identifier`.
+    pub upgrade_code: Option<String>,
+    /// Optional explicit ProductCode GUID (defaults to deterministic UUIDv5 of id + version).
+    pub product_code: Option<String>,
+    /// Manufacturer / publisher name (defaults to `PackageSpec::vendor`).
+    pub manufacturer: Option<String>,
+    /// Custom installation subdirectory name under Program Files / LocalAppData
+    /// (defaults to `PackageSpec::display_name`).
+    pub install_dir_name: Option<String>,
+    /// Windows Installer LCID language code (defaults to `1033` = en-US; e.g. `2052` = zh-CN).
+    pub language_id: u16,
+    /// Create a Start Menu shortcut for GUI applications.
+    pub start_menu_shortcut: bool,
+    /// Create a Desktop shortcut for GUI applications.
+    pub desktop_shortcut: bool,
+    /// Install scope: `true` for per-machine (`ProgramFiles64Folder`), `false` for per-user.
+    pub per_machine: bool,
+    /// Whether to compress files inside the embedded CAB with MSZIP (`true`) or Store (`false`).
+    pub compress: bool,
+    /// Additional key-value entries added to the MSI `Property` table.
+    pub extra_properties: BTreeMap<String, String>,
+}
+
+impl Default for MsiOptions {
+    fn default() -> MsiOptions {
+        MsiOptions {
+            upgrade_code: None,
+            product_code: None,
+            manufacturer: None,
+            install_dir_name: None,
+            language_id: 1033,
+            start_menu_shortcut: true,
+            desktop_shortcut: false,
+            per_machine: true,
+            compress: true,
+            extra_properties: BTreeMap::new(),
+        }
+    }
+}
+
+impl MsiOptions {
+    /// Sets an explicit UpgradeCode GUID.
+    pub fn with_upgrade_code(mut self, guid: &str) -> MsiOptions {
+        self.upgrade_code = Some(guid.to_string());
+        self
+    }
+
+    /// Sets an explicit ProductCode GUID.
+    pub fn with_product_code(mut self, guid: &str) -> MsiOptions {
+        self.product_code = Some(guid.to_string());
+        self
+    }
+
+    /// Sets the MSI `Manufacturer` property.
+    pub fn with_manufacturer(mut self, manufacturer: &str) -> MsiOptions {
+        self.manufacturer = Some(manufacturer.to_string());
+        self
+    }
+
+    /// Sets a custom installation folder name under Program Files / LocalAppData.
+    pub fn with_install_dir_name(mut self, name: &str) -> MsiOptions {
+        self.install_dir_name = Some(name.to_string());
+        self
+    }
+
+    /// Sets the MSI LCID language code (e.g. `1033` for en-US, `2052` for zh-CN).
+    pub fn with_language_id(mut self, lcid: u16) -> MsiOptions {
+        self.language_id = lcid;
+        self
+    }
+
+    /// Controls Start Menu shortcut creation for GUI applications.
+    pub fn with_start_menu_shortcut(mut self, enabled: bool) -> MsiOptions {
+        self.start_menu_shortcut = enabled;
+        self
+    }
+
+    /// Controls Desktop shortcut creation for GUI applications.
+    pub fn with_desktop_shortcut(mut self, enabled: bool) -> MsiOptions {
+        self.desktop_shortcut = enabled;
+        self
+    }
+
+    /// Sets install scope (`true` = per-machine, `false` = per-user).
+    pub fn with_per_machine(mut self, per_machine: bool) -> MsiOptions {
+        self.per_machine = per_machine;
+        self
+    }
+
+    /// Controls MSZIP CAB compression (`true`) vs uncompressed Store (`false`).
+    pub fn with_compress(mut self, compress: bool) -> MsiOptions {
+        self.compress = compress;
+        self
+    }
+
+    /// Adds a custom key-value entry to the MSI `Property` table.
+    pub fn with_property(mut self, key: &str, value: &str) -> MsiOptions {
+        self.extra_properties
+            .insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+/// Optional Debian `.deb` customization settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebOptions {
+    /// Debian section (defaults to `"utils"`).
+    pub section: Option<String>,
+    /// Debian priority (defaults to `"optional"`).
+    pub priority: Option<String>,
+    /// Maintainer field (`"Name <email>"`).
+    pub maintainer: Option<String>,
+    /// Runtime package dependencies (`Depends:` header).
+    pub depends: Vec<String>,
+    /// Recommended packages (`Recommends:` header).
+    pub recommends: Vec<String>,
+    /// Conflicting packages (`Conflicts:` header).
+    pub conflicts: Vec<String>,
+    /// Replaced packages (`Replaces:` header).
+    pub replaces: Vec<String>,
+    /// Virtual packages provided (`Provides:` header).
+    pub provides: Vec<String>,
+    /// Desktop entry categories (e.g. `["Utility"]` or `["Game"]`).
+    pub categories: Vec<String>,
+    /// Optional `preinst` maintainer script contents.
+    pub pre_install: Option<String>,
+    /// Optional `postinst` maintainer script contents.
+    pub post_install: Option<String>,
+    /// Optional `prerm` maintainer script contents.
+    pub pre_remove: Option<String>,
+    /// Optional `postrm` maintainer script contents.
+    pub post_remove: Option<String>,
+}
+
+impl DebOptions {
+    /// Sets the Debian archive section (e.g. `"games"`, `"utils"`).
+    pub fn with_section(mut self, section: &str) -> DebOptions {
+        self.section = Some(section.to_string());
+        self
+    }
+
+    /// Sets the Debian priority (e.g. `"optional"`).
+    pub fn with_priority(mut self, priority: &str) -> DebOptions {
+        self.priority = Some(priority.to_string());
+        self
+    }
+
+    /// Sets the `Maintainer:` header value.
+    pub fn with_maintainer(mut self, maintainer: &str) -> DebOptions {
+        self.maintainer = Some(maintainer.to_string());
+        self
+    }
+
+    /// Appends a runtime dependency to `Depends:`.
+    pub fn add_depend(mut self, dep: &str) -> DebOptions {
+        self.depends.push(dep.to_string());
+        self
+    }
+
+    /// Replaces the `Depends:` list.
+    pub fn with_depends(mut self, deps: Vec<String>) -> DebOptions {
+        self.depends = deps;
+        self
+    }
+
+    /// Sets the `Recommends:` list.
+    pub fn with_recommends(mut self, pkgs: Vec<String>) -> DebOptions {
+        self.recommends = pkgs;
+        self
+    }
+
+    /// Sets the `Conflicts:` list.
+    pub fn with_conflicts(mut self, pkgs: Vec<String>) -> DebOptions {
+        self.conflicts = pkgs;
+        self
+    }
+
+    /// Sets the `Replaces:` list.
+    pub fn with_replaces(mut self, pkgs: Vec<String>) -> DebOptions {
+        self.replaces = pkgs;
+        self
+    }
+
+    /// Sets the `Provides:` list.
+    pub fn with_provides(mut self, pkgs: Vec<String>) -> DebOptions {
+        self.provides = pkgs;
+        self
+    }
+
+    /// Sets `.desktop` categories.
+    pub fn with_categories(mut self, categories: Vec<String>) -> DebOptions {
+        self.categories = categories;
+        self
+    }
+
+    /// Sets the `preinst` script.
+    pub fn with_pre_install(mut self, script: &str) -> DebOptions {
+        self.pre_install = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `postinst` script.
+    pub fn with_post_install(mut self, script: &str) -> DebOptions {
+        self.post_install = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `prerm` script.
+    pub fn with_pre_remove(mut self, script: &str) -> DebOptions {
+        self.pre_remove = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `postrm` script.
+    pub fn with_post_remove(mut self, script: &str) -> DebOptions {
+        self.post_remove = Some(script.to_string());
+        self
+    }
+}
+
+/// Optional RPM `.rpm` customization settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RpmOptions {
+    /// RPM release string (defaults to `"1"`).
+    pub release: Option<String>,
+    /// Optional numeric RPM epoch (`TAG_EPOCH`).
+    pub epoch: Option<u32>,
+    /// RPM group (defaults to `"Applications/System"`).
+    pub group: Option<String>,
+    /// Optional packager identity (`TAG_PACKAGER`).
+    pub packager: Option<String>,
+    /// Runtime package requirements (`TAG_REQUIRENAME`).
+    pub requires: Vec<String>,
+    /// Capabilities provided (`TAG_PROVIDENAME`).
+    pub provides: Vec<String>,
+    /// Conflicting packages (`TAG_CONFLICTNAME`).
+    pub conflicts: Vec<String>,
+    /// Obsoleted packages (`TAG_OBSOLETENAME`).
+    pub obsoletes: Vec<String>,
+    /// Desktop entry categories.
+    pub categories: Vec<String>,
+    /// Optional `%pre` install scriptlet (executed with `/bin/sh`).
+    pub pre_install: Option<String>,
+    /// Optional `%post` install scriptlet (executed with `/bin/sh`).
+    pub post_install: Option<String>,
+    /// Optional `%preun` uninstall scriptlet (executed with `/bin/sh`).
+    pub pre_uninstall: Option<String>,
+    /// Optional `%postun` uninstall scriptlet (executed with `/bin/sh`).
+    pub post_uninstall: Option<String>,
+}
+
+impl RpmOptions {
+    /// Sets the RPM release string (e.g. `"1.fc40"`).
+    pub fn with_release(mut self, release: &str) -> RpmOptions {
+        self.release = Some(release.to_string());
+        self
+    }
+
+    /// Sets the numeric RPM epoch.
+    pub fn with_epoch(mut self, epoch: u32) -> RpmOptions {
+        self.epoch = Some(epoch);
+        self
+    }
+
+    /// Sets the RPM group (e.g. `"Amusements/Games"`).
+    pub fn with_group(mut self, group: &str) -> RpmOptions {
+        self.group = Some(group.to_string());
+        self
+    }
+
+    /// Sets the RPM packager string.
+    pub fn with_packager(mut self, packager: &str) -> RpmOptions {
+        self.packager = Some(packager.to_string());
+        self
+    }
+
+    /// Sets `Requires` entries.
+    pub fn with_requires(mut self, requires: Vec<String>) -> RpmOptions {
+        self.requires = requires;
+        self
+    }
+
+    /// Sets `Provides` entries.
+    pub fn with_provides(mut self, provides: Vec<String>) -> RpmOptions {
+        self.provides = provides;
+        self
+    }
+
+    /// Sets `Conflicts` entries.
+    pub fn with_conflicts(mut self, conflicts: Vec<String>) -> RpmOptions {
+        self.conflicts = conflicts;
+        self
+    }
+
+    /// Sets `Obsoletes` entries.
+    pub fn with_obsoletes(mut self, obsoletes: Vec<String>) -> RpmOptions {
+        self.obsoletes = obsoletes;
+        self
+    }
+
+    /// Sets `.desktop` categories.
+    pub fn with_categories(mut self, categories: Vec<String>) -> RpmOptions {
+        self.categories = categories;
+        self
+    }
+
+    /// Sets the `%pre` scriptlet.
+    pub fn with_pre_install(mut self, script: &str) -> RpmOptions {
+        self.pre_install = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `%post` scriptlet.
+    pub fn with_post_install(mut self, script: &str) -> RpmOptions {
+        self.post_install = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `%preun` scriptlet.
+    pub fn with_pre_uninstall(mut self, script: &str) -> RpmOptions {
+        self.pre_uninstall = Some(script.to_string());
+        self
+    }
+
+    /// Sets the `%postun` scriptlet.
+    pub fn with_post_uninstall(mut self, script: &str) -> RpmOptions {
+        self.post_uninstall = Some(script.to_string());
+        self
+    }
+}
+
+/// Optional Linux `.AppImage` customization settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppImageOptions {
+    /// Prebuilt AppImage Type-2 ELF runtime bytes (prepended before the SquashFS image).
+    pub runtime: Option<Vec<u8>>,
+    /// Desktop entry categories (defaults to `["Utility"]`).
+    pub categories: Vec<String>,
+    /// Optional custom `AppRun` executable/script bytes replacing the generated wrapper.
+    pub custom_apprun: Option<Vec<u8>>,
+    /// Additional key-value lines written into the root `.desktop` file
+    /// (e.g. `StartupWMClass`, `MimeType`).
+    pub extra_desktop_entries: BTreeMap<String, String>,
+}
+
+impl AppImageOptions {
+    /// Sets the AppImage Type-2 ELF runtime bytes.
+    pub fn with_runtime(mut self, runtime: Vec<u8>) -> AppImageOptions {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Sets `.desktop` categories.
+    pub fn with_categories(mut self, categories: Vec<String>) -> AppImageOptions {
+        self.categories = categories;
+        self
+    }
+
+    /// Replaces the generated `AppRun` shell script with custom bytes.
+    pub fn with_custom_apprun(mut self, apprun: Vec<u8>) -> AppImageOptions {
+        self.custom_apprun = Some(apprun);
+        self
+    }
+
+    /// Appends a custom key-value entry to the `.desktop` file.
+    pub fn with_desktop_entry(mut self, key: &str, value: &str) -> AppImageOptions {
+        self.extra_desktop_entries
+            .insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+/// Complete specification describing an application to package.
+#[derive(Clone, Debug)]
+pub struct PackageSpec {
+    /// Package / executable identifier (e.g. `"starlight-bastion"`).
+    pub package_name: String,
+    /// Human-readable display name (e.g. `"Starlight Bastion"`).
+    pub display_name: String,
+    /// Reverse-DNS application identifier (e.g. `"com.example.starlight-bastion"`).
+    pub identifier: String,
+    /// Semantic version string (e.g. `"0.1.0"`).
+    pub version: String,
+    /// Short one-line description / summary.
+    pub description: String,
+    /// License identifier (e.g. `"MIT"`).
+    pub license: String,
+    /// Vendor / author string.
+    pub vendor: String,
+    /// Homepage / repository URL.
+    pub homepage: Option<String>,
+    /// Whether this target is a GUI application (controls macOS `.app` bundle layout,
+    /// Linux `.desktop` `Terminal=false`, and Windows MSI shortcut creation; Windows PE
+    /// subsystem remains controlled by `#![windows_subsystem]` in source code).
+    pub gui: bool,
+    /// Target CPU architecture.
+    pub arch: TargetArch,
+    /// Executable filename (without `.exe` unless explicitly set).
+    pub binary_name: String,
+    /// Compiled executable bytes.
+    pub binary_data: Vec<u8>,
+    /// Optional source PNG icon bytes (converted automatically per platform).
+    pub icon_png: Option<Vec<u8>>,
+    /// Bundled resource files.
+    pub resources: Vec<ResourceFile>,
+    /// macOS DMG options.
+    pub dmg: DmgOptions,
+    /// Windows MSI options.
+    pub msi: MsiOptions,
+    /// Debian DEB options.
+    pub deb: DebOptions,
+    /// Red Hat RPM options.
+    pub rpm: RpmOptions,
+    /// Linux AppImage options.
+    pub appimage: AppImageOptions,
+}
+
+impl PackageSpec {
+    /// Creates a new [`PackageSpec`] with sensible defaults.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use packager::{DmgOptions, PackageSpec};
+    ///
+    /// let spec = PackageSpec::new("my-app", "0.1.0", b"binary".to_vec())
+    ///     .with_display_name("My App")
+    ///     .with_gui(true)
+    ///     .with_dmg(DmgOptions::standard().with_category("public.app-category.games"));
+    /// assert_eq!(spec.display_name, "My App");
+    /// assert!(spec.gui);
+    /// ```
+    pub fn new(package_name: &str, version: &str, binary_data: Vec<u8>) -> PackageSpec {
+        let pkg = package_name.to_string();
+        let ident = format!("com.fero.{}", sanitize_identifier(&pkg));
+        PackageSpec {
+            display_name: pkg.clone(),
+            binary_name: pkg.clone(),
+            identifier: ident,
+            package_name: pkg,
+            version: version.to_string(),
+            description: String::new(),
+            license: "MIT".to_string(),
+            vendor: "Fero Contributors".to_string(),
+            homepage: None,
+            gui: false,
+            arch: TargetArch::host(),
+            binary_data,
+            icon_png: None,
+            resources: Vec::new(),
+            dmg: DmgOptions::standard(),
+            msi: MsiOptions::default(),
+            deb: DebOptions::default(),
+            rpm: RpmOptions::default(),
+            appimage: AppImageOptions::default(),
+        }
+    }
+
+    /// Sets the human-readable application name.
+    pub fn with_display_name(mut self, name: &str) -> PackageSpec {
+        self.display_name = name.to_string();
+        self
+    }
+
+    /// Sets the reverse-DNS application identifier.
+    pub fn with_identifier(mut self, identifier: &str) -> PackageSpec {
+        self.identifier = identifier.to_string();
+        self
+    }
+
+    /// Sets whether this target is a GUI application.
+    pub fn with_gui(mut self, gui: bool) -> PackageSpec {
+        self.gui = gui;
+        self
+    }
+
+    /// Sets the short description.
+    pub fn with_description(mut self, description: &str) -> PackageSpec {
+        self.description = description.to_string();
+        self
+    }
+
+    /// Sets the vendor / publisher name.
+    pub fn with_vendor(mut self, vendor: &str) -> PackageSpec {
+        self.vendor = vendor.to_string();
+        self
+    }
+
+    /// Sets the license string.
+    pub fn with_license(mut self, license: &str) -> PackageSpec {
+        self.license = license.to_string();
+        self
+    }
+
+    /// Sets the homepage / repository URL.
+    pub fn with_homepage(mut self, homepage: &str) -> PackageSpec {
+        self.homepage = Some(homepage.to_string());
+        self
+    }
+
+    /// Sets the target CPU architecture.
+    pub fn with_arch(mut self, arch: TargetArch) -> PackageSpec {
+        self.arch = arch;
+        self
+    }
+
+    /// Sets the executable filename inside the package.
+    pub fn with_binary_name(mut self, binary_name: &str) -> PackageSpec {
+        self.binary_name = binary_name.to_string();
+        self
+    }
+
+    /// Sets the source PNG icon bytes.
+    pub fn with_icon_png(mut self, png_bytes: Vec<u8>) -> PackageSpec {
+        self.icon_png = Some(png_bytes);
+        self
+    }
+
+    /// Sets macOS `.dmg` format options.
+    pub fn with_dmg(mut self, dmg: DmgOptions) -> PackageSpec {
+        self.dmg = dmg;
+        self
+    }
+
+    /// Sets Windows `.msi` format options.
+    pub fn with_msi(mut self, msi: MsiOptions) -> PackageSpec {
+        self.msi = msi;
+        self
+    }
+
+    /// Sets Debian `.deb` format options.
+    pub fn with_deb(mut self, deb: DebOptions) -> PackageSpec {
+        self.deb = deb;
+        self
+    }
+
+    /// Sets Red Hat `.rpm` format options.
+    pub fn with_rpm(mut self, rpm: RpmOptions) -> PackageSpec {
+        self.rpm = rpm;
+        self
+    }
+
+    /// Sets Linux `.AppImage` format options.
+    pub fn with_appimage(mut self, appimage: AppImageOptions) -> PackageSpec {
+        self.appimage = appimage;
+        self
+    }
+
+    /// Appends a single regular resource file (`0o644`).
+    pub fn add_resource(mut self, rel_path: &str, data: Vec<u8>) -> PackageSpec {
+        self.resources.push(ResourceFile::new(rel_path, data));
+        self
+    }
+
+    /// Appends an executable resource file (`0o755`).
+    pub fn add_executable_resource(mut self, rel_path: &str, data: Vec<u8>) -> PackageSpec {
+        self.resources
+            .push(ResourceFile::executable(rel_path, data));
+        self
+    }
+
+    /// Recursively loads all files under `src_dir` into `dest_prefix` inside the package.
+    pub fn add_resource_dir(mut self, src_dir: &Path, dest_prefix: &str) -> Result<PackageSpec> {
+        let mut collected = Vec::new();
+        collect_dir_recursive(src_dir, src_dir, dest_prefix, &mut collected)?;
+        collected.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        self.resources.extend(collected);
+        Ok(self)
+    }
+
+    /// Validates required fields before packaging.
+    pub fn validate(&self) -> Result<()> {
+        if self.package_name.trim().is_empty() {
+            return Err(PackageError::InvalidSpec(
+                "package_name must not be empty".to_string(),
+            ));
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(PackageError::InvalidSpec(
+                "display_name must not be empty".to_string(),
+            ));
+        }
+        if self.version.trim().is_empty() {
+            return Err(PackageError::InvalidSpec(
+                "version must not be empty".to_string(),
+            ));
+        }
+        if self.binary_name.trim().is_empty() {
+            return Err(PackageError::InvalidSpec(
+                "binary_name must not be empty".to_string(),
+            ));
+        }
+        if self.binary_data.is_empty() {
+            return Err(PackageError::InvalidSpec(
+                "binary_data must not be empty".to_string(),
+            ));
+        }
+        for res in &self.resources {
+            if res.rel_path.is_empty()
+                || res.rel_path.starts_with('/')
+                || res.rel_path.contains("..")
+            {
+                return Err(PackageError::InvalidSpec(
+                    format!(
+                    "invalid resource path `{}`",
+                    res.rel_path
+                ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes a canonical output filename for the given `format`.
+    pub fn artifact_filename(&self, format: PackageFormat) -> String {
+        let base = sanitize_filename(&self.package_name);
+        match format {
+            PackageFormat::Deb => format!("{}_{}_{}.deb", base, self.version, self.arch.deb_arch()),
+            PackageFormat::Rpm => {
+                let rel = self.rpm.release.as_deref().unwrap_or("1");
+                format!(
+                    "{}-{}-{}.{}.rpm",
+                    base,
+                    self.version,
+                    rel,
+                    self.arch.rpm_arch()
+                )
+            }
+            PackageFormat::Dmg => format!("{}-{}-{}.dmg", base, self.version, self.arch.as_str()),
+            PackageFormat::Msi => format!("{}-{}-{}.msi", base, self.version, self.arch.as_str()),
+            PackageFormat::AppImage => {
+                format!("{}-{}-{}.AppImage", base, self.version, self.arch.as_str())
+            }
+        }
+    }
+}
+
+/// Output produced by building a single installer artifact.
+#[derive(Clone, Debug)]
+pub struct PackageArtifact {
+    /// Installer format that was produced.
+    pub format: PackageFormat,
+    /// Suggested filename (e.g. `"my-app-0.1.0-aarch64.dmg"`).
+    pub filename: String,
+    /// Serialized installer bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl PackageArtifact {
+    /// Writes the artifact into `out_dir`, creating parent directories as needed,
+    /// and returns the full output path.
+    pub fn write_to_dir(&self, out_dir: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(out_dir)?;
+        let path = out_dir.join(&self.filename);
+        std::fs::write(&path, &self.bytes)?;
+        maybe_mark_executable(&path, self.format);
+        Ok(path)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn maybe_mark_executable(path: &Path, format: PackageFormat) {
+    if format == PackageFormat::AppImage {
+        let p = path.to_path_buf();
+        let _ = std::task::block_on(async move {
+            std::process::Command::new("chmod")
+                .arg("+x")
+                .arg(&p)
+                .status()
+                .await
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn maybe_mark_executable(_path: &Path, _format: PackageFormat) {}
+
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+pub(crate) fn resize_png_icon(png_bytes: &[u8], size: u32) -> Result<Vec<u8>> {
+    let img = image::Image::from_memory(png_bytes)
+        .map_err(|e| PackageError::InvalidBinary(format!("failed to decode PNG icon: {e}")))?;
+    let resized = if img.width() == size && img.height() == size {
+        img
+    } else {
+        img.resize(size, size, image::FilterType::CatmullRom)
+    };
+    resized
+        .encode(image::ImageFormat::Png)
+        .map_err(|e| PackageError::Format(format!("failed to encode resized PNG: {e}")))
+}
+
+fn file_mode_from_path(_path: &Path) -> Result<u32> {
+    Ok(0o644)
+}
+
+pub(crate) fn normalize_rel_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+pub(crate) fn sanitize_identifier(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "app".to_string()
+    } else {
+        out
+    }
+}
+
+pub(crate) fn sanitize_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "app".to_string()
+    } else {
+        out
+    }
+}
+
+fn collect_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    dest_prefix: &str,
+    out: &mut Vec<ResourceFile>,
+) -> Result<()> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    let clean_prefix = normalize_rel_path(dest_prefix);
+    for path in entries {
+        if path.is_dir() {
+            collect_dir_recursive(root, &path, dest_prefix, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+            let rel_str = normalize_rel_path(&rel.to_string_lossy());
+            let full_rel = if clean_prefix.is_empty() {
+                rel_str
+            } else {
+                format!("{clean_prefix}/{rel_str}")
+            };
+            let data = std::fs::read(&path)?;
+            let mode = file_mode_from_path(&path)?;
+            out.push(ResourceFile {
+                rel_path: full_rel,
+                data,
+                mode,
+            });
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,149 @@
+//! Pure-Fero cross-platform application packager supporting Windows (`.msi`), macOS (`.dmg`),
+//! and Linux (`.deb`, `.rpm`, `.AppImage`).
+//!
+//! Each installer format is built strictly from pure-Fero ecosystem crates (`ar`, `tar`, `cpio`,
+//! `cfb`, `cab`, `squashfs`, `hfsplus`, `udif`, `ico`, `icns`, `macho-sign`, `pe-res`) with zero
+//! external packaging tool dependencies.
+//!
+//! # Features
+//!
+//! All five installer features (`deb`, `rpm`, `dmg`, `appimage`, `msi`) are enabled by default
+//! and are strictly additive. Disabling any feature omits its backend crates while keeping every
+//! [`PackageFormat`] enum variant intact (calling [`Packager::build`] on a disabled format returns
+//! [`PackageError::UnsupportedFormat`]).
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! # #[cfg(feature = "deb")]
+//! # fn main() {
+//! use packager::prelude::*;
+//!
+//! let spec = PackageSpec::new("hello-app", "0.1.0", b"#!/bin/sh\necho hi\n".to_vec())
+//!     .with_display_name("Hello App")
+//!     .with_identifier("com.example.hello-app")
+//!     .with_description("Example application packaged in pure Fero")
+//!     .with_gui(true)
+//!     .add_resource("data/config.txt", b"mode=release\n".to_vec());
+//!
+//! let artifact = Packager::build(&spec, PackageFormat::Deb).unwrap();
+//! assert!(artifact.filename.ends_with(".deb"));
+//! assert!(artifact.bytes.starts_with(b"!<arch>\n"));
+//! # }
+//! # #[cfg(not(feature = "deb"))]
+//! # fn main() {}
+//! ```
+
+#![deny(missing_docs)]
+
+mod error;
+mod spec;
+
+#[cfg(feature = "appimage")]
+pub mod appimage;
+#[cfg(feature = "deb")]
+pub mod deb;
+#[cfg(feature = "dmg")]
+pub mod dmg;
+#[cfg(feature = "msi")]
+pub mod msi;
+#[cfg(feature = "rpm")]
+pub mod rpm;
+
+pub use error::{PackageError, Result};
+pub use spec::{
+    AppImageOptions, DebOptions, DmgOptions, MsiOptions, PackageArtifact, PackageFormat,
+    PackageSpec, ResourceFile, RpmOptions, TargetArch, TargetOs,
+};
+
+/// Commonly used types for building installer packages.
+pub mod prelude {
+    pub use crate::{
+        AppImageOptions, DebOptions, DmgOptions, MsiOptions, PackageArtifact, PackageError,
+        PackageFormat, PackageSpec, Packager, ResourceFile, Result, RpmOptions, TargetArch,
+        TargetOs,
+    };
+}
+
+/// High-level entry point for building one or more installer formats from a [`PackageSpec`].
+pub struct Packager;
+
+impl Packager {
+    /// Builds a single installer artifact for the requested [`PackageFormat`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageError::UnsupportedFormat`] if the format's feature is disabled,
+    /// [`PackageError::InvalidSpec`] if required metadata is missing, or an encoding/I/O error.
+    pub fn build(spec: &PackageSpec, format: PackageFormat) -> Result<PackageArtifact> {
+        match format {
+            PackageFormat::Deb => build_deb_dispatch(spec),
+            PackageFormat::Rpm => build_rpm_dispatch(spec),
+            PackageFormat::Dmg => build_dmg_dispatch(spec),
+            PackageFormat::AppImage => build_appimage_dispatch(spec),
+            PackageFormat::Msi => build_msi_dispatch(spec),
+        }
+    }
+
+    /// Builds multiple installer formats in order from the same [`PackageSpec`].
+    pub fn build_all(
+        spec: &PackageSpec,
+        formats: &[PackageFormat],
+    ) -> Result<Vec<PackageArtifact>> {
+        let mut out = Vec::with_capacity(formats.len());
+        for &fmt in formats {
+            out.push(Packager::build(spec, fmt)?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "deb")]
+fn build_deb_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    deb::build_deb(spec)
+}
+
+#[cfg(not(feature = "deb"))]
+fn build_deb_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("deb".to_string()))
+}
+
+#[cfg(feature = "rpm")]
+fn build_rpm_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    rpm::build_rpm(spec)
+}
+
+#[cfg(not(feature = "rpm"))]
+fn build_rpm_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("rpm".to_string()))
+}
+
+#[cfg(feature = "dmg")]
+fn build_dmg_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    dmg::build_dmg(spec)
+}
+
+#[cfg(not(feature = "dmg"))]
+fn build_dmg_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("dmg".to_string()))
+}
+
+#[cfg(feature = "appimage")]
+fn build_appimage_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    appimage::build_appimage(spec)
+}
+
+#[cfg(not(feature = "appimage"))]
+fn build_appimage_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("appimage".to_string()))
+}
+
+#[cfg(feature = "msi")]
+fn build_msi_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    msi::build_msi(spec)
+}
+
+#[cfg(not(feature = "msi"))]
+fn build_msi_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("msi".to_string()))
+}

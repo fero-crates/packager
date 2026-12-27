@@ -1,0 +1,255 @@
+//! Pure-Fero Debian `.deb` installer builder (`ar` + `control.tar.gz` + `data.tar.gz`).
+
+use std::{collections::BTreeSet, io::Write};
+
+use ar::ArWriter;
+use compress::{Compression, write::GzEncoder};
+use crypto::md5::{Digest, Md5};
+use tar::TarWriter;
+
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, spec::sanitize_identifier,
+};
+
+/// Builds a Debian `.deb` binary package from `spec`.
+pub fn build_deb(spec: &PackageSpec) -> Result<PackageArtifact> {
+    spec.validate()?;
+
+    let pkg_id = sanitize_deb_name(&spec.package_name);
+    let bin_rel = format!("usr/bin/{}", spec.binary_name);
+    let share_root = format!("usr/share/{pkg_id}");
+
+    let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    files.push((bin_rel, 0o755, spec.binary_data.clone()));
+
+    for res in &spec.resources {
+        let dest = format!("{share_root}/{}", res.rel_path);
+        files.push((dest, res.mode, res.data.clone()));
+    }
+
+    if let Some(ref icon_png) = spec.icon_png {
+        let png256 = crate::spec::resize_png_icon(icon_png, 256)?;
+        files.push((
+            format!("usr/share/icons/hicolor/256x256/apps/{pkg_id}.png"),
+            0o644,
+            png256,
+        ));
+    }
+
+    if spec.gui {
+        let desktop = render_desktop_entry(spec, &pkg_id, &spec.deb.categories);
+        files.push((
+            format!("usr/share/applications/{pkg_id}.desktop"),
+            0o644,
+            desktop.into_bytes(),
+        ));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for (path, _, _) in &files {
+        let mut cur = path.as_str();
+        while let Some(idx) = cur.rfind('/') {
+            cur = &cur[..idx];
+            if !cur.is_empty() {
+                dirs.insert(cur.to_string());
+            }
+        }
+    }
+
+    let mut data_tar = TarWriter::new();
+    data_tar
+        .add_dir("./", 0o755)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    for d in &dirs {
+        data_tar
+            .add_dir(&format!("./{d}"), 0o755)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+    }
+
+    let mut md5sums = String::new();
+    let mut installed_bytes: u64 = 0;
+    for (path, mode, data) in &files {
+        data_tar
+            .add_file(&format!("./{path}"), *mode, data)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+        installed_bytes += data.len() as u64;
+        let digest = Md5::digest(data);
+        md5sums.push_str(&hex_lower(&digest));
+        md5sums.push_str("  ");
+        md5sums.push_str(path);
+        md5sums.push('\n');
+    }
+    let data_tar_gz = gzip_compress(&data_tar.finish())?;
+
+    let installed_kb = installed_bytes.div_ceil(1024).max(1);
+    let section = spec.deb.section.as_deref().unwrap_or("utils");
+    let priority = spec.deb.priority.as_deref().unwrap_or("optional");
+    let maintainer = spec
+        .deb
+        .maintainer
+        .clone()
+        .unwrap_or_else(|| format!("{} <noreply@example.com>", spec.vendor));
+    let summary = if spec.description.is_empty() {
+        spec.display_name.clone()
+    } else {
+        spec.description
+            .lines()
+            .next()
+            .unwrap_or(&spec.display_name)
+            .to_string()
+    };
+
+    let mut control = String::new();
+    control.push_str("Package: ");
+    control.push_str(&pkg_id);
+    control.push_str("\nVersion: ");
+    control.push_str(&spec.version);
+    control.push_str("\nSection: ");
+    control.push_str(section);
+    control.push_str("\nPriority: ");
+    control.push_str(priority);
+    control.push_str("\nArchitecture: ");
+    control.push_str(spec.arch.deb_arch());
+    control.push_str("\nInstalled-Size: ");
+    control.push_str(&installed_kb.to_string());
+    control.push_str("\nMaintainer: ");
+    control.push_str(&maintainer);
+    control.push('\n');
+    if !spec.deb.depends.is_empty() {
+        control.push_str("Depends: ");
+        control.push_str(&spec.deb.depends.join(", "));
+        control.push('\n');
+    }
+    if !spec.deb.recommends.is_empty() {
+        control.push_str("Recommends: ");
+        control.push_str(&spec.deb.recommends.join(", "));
+        control.push('\n');
+    }
+    if !spec.deb.conflicts.is_empty() {
+        control.push_str("Conflicts: ");
+        control.push_str(&spec.deb.conflicts.join(", "));
+        control.push('\n');
+    }
+    if !spec.deb.replaces.is_empty() {
+        control.push_str("Replaces: ");
+        control.push_str(&spec.deb.replaces.join(", "));
+        control.push('\n');
+    }
+    if !spec.deb.provides.is_empty() {
+        control.push_str("Provides: ");
+        control.push_str(&spec.deb.provides.join(", "));
+        control.push('\n');
+    }
+    if let Some(ref hp) = spec.homepage {
+        control.push_str("Homepage: ");
+        control.push_str(hp);
+        control.push('\n');
+    }
+    control.push_str("Description: ");
+    control.push_str(&summary);
+    control.push('\n');
+
+    let mut control_tar = TarWriter::new();
+    control_tar
+        .add_dir("./", 0o755)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    control_tar
+        .add_file("./control", 0o644, control.as_bytes())
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    control_tar
+        .add_file("./md5sums", 0o644, md5sums.as_bytes())
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    for &(script_name, script_opt) in &[
+        ("./preinst", &spec.deb.pre_install),
+        ("./postinst", &spec.deb.post_install),
+        ("./prerm", &spec.deb.pre_remove),
+        ("./postrm", &spec.deb.post_remove),
+    ] {
+        if let Some(script_body) = script_opt {
+            control_tar
+                .add_file(script_name, 0o755, script_body.as_bytes())
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+        }
+    }
+    let control_tar_gz = gzip_compress(&control_tar.finish())?;
+
+    let mut archive = ArWriter::new();
+    archive
+        .add_file("debian-binary", b"2.0\n")
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    archive
+        .add_file("control.tar.gz", &control_tar_gz)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+    archive
+        .add_file("data.tar.gz", &data_tar_gz)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+
+    Ok(PackageArtifact {
+        format: PackageFormat::Deb,
+        filename: spec.artifact_filename(PackageFormat::Deb),
+        bytes: archive.finish(),
+    })
+}
+
+fn render_desktop_entry(spec: &PackageSpec, icon_name: &str, categories: &[String]) -> String {
+    let cats = if categories.is_empty() {
+        "Utility;".to_string()
+    } else {
+        let mut s = categories.join(";");
+        if !s.ends_with(';') {
+            s.push(';');
+        }
+        s
+    };
+    let comment = if spec.description.is_empty() {
+        spec.display_name.as_str()
+    } else {
+        spec.description
+            .lines()
+            .next()
+            .unwrap_or_else(|| spec.display_name.as_str())
+    };
+    let terminal = if spec.gui { "false" } else { "true" };
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\nType=Application\nName=");
+    out.push_str(&spec.display_name);
+    out.push_str("\nComment=");
+    out.push_str(comment);
+    out.push_str("\nExec=");
+    out.push_str(&spec.binary_name);
+    out.push_str("\nIcon=");
+    out.push_str(icon_name);
+    out.push_str("\nTerminal=");
+    out.push_str(terminal);
+    out.push_str("\nCategories=");
+    out.push_str(&cats);
+    out.push('\n');
+    out
+}
+
+fn sanitize_deb_name(raw: &str) -> String {
+    let s = sanitize_identifier(raw).replace('_', "-");
+    if s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        s
+    } else {
+        format!("pkg-{s}")
+    }
+}
+
+fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data)?;
+    enc.finish().map_err(PackageError::Io)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

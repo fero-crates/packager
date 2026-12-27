@@ -1,0 +1,315 @@
+use image::{ColorType, Image, ImageFormat};
+use packager::prelude::*;
+
+fn sample_png_icon() -> Vec<u8> {
+    let mut img = Image::from_rgba_fill(64, 64, ColorType::Rgba8, [30, 90, 200, 255]);
+    for y in 16..48 {
+        for x in 16..48 {
+            img.put_pixel_rgba(x, y, [255, 210, 60, 255]);
+        }
+    }
+    img.encode(ImageFormat::Png).unwrap()
+}
+
+fn sample_spec() -> PackageSpec {
+    PackageSpec::new("demo-app", "1.2.3", b"#!/bin/sh\necho hello\n".to_vec())
+        .with_display_name("Demo App")
+        .with_identifier("com.example.demo-app")
+        .with_description("Pure-Fero packaged application")
+        .with_vendor("Fero Team")
+        .with_license("MIT")
+        .with_gui(true)
+        .with_arch(TargetArch::Aarch64)
+        .with_icon_png(sample_png_icon())
+        .add_resource("mods/base/config.txt", b"difficulty=standard\n".to_vec())
+        .add_resource("mods/base/lang/en.txt", b"title=Demo App\n".to_vec())
+}
+
+#[cfg(feature = "msi")]
+fn minimal_pe64() -> Vec<u8> {
+    let mut buf = vec![0u8; 0x600];
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe_off = 0x80usize;
+    buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe_off + 4;
+    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes());
+    buf[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt + 60..opt + 64].copy_from_slice(&0x0400u32.to_le_bytes());
+    buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sec = opt + 240;
+    buf[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x0200u32.to_le_bytes());
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sec + 16..sec + 20].copy_from_slice(&0x0200u32.to_le_bytes());
+    buf[sec + 20..sec + 24].copy_from_slice(&0x0400u32.to_le_bytes());
+    buf[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf
+}
+
+#[cfg(feature = "deb")]
+#[test]
+fn test_build_deb() {
+    use std::io::Read;
+
+    use compress::read::GzDecoder;
+
+    let spec = sample_spec()
+        .with_homepage("https://example.com/demo")
+        .with_deb(
+            DebOptions::default()
+                .with_section("games")
+                .add_depend("libc6")
+                .with_recommends(vec!["vulkan-tools".to_string()])
+                .with_provides(vec!["demo-app-virtual".to_string()])
+                .with_post_install("#!/bin/sh\necho installed\n"),
+        );
+    let art = Packager::build(&spec, PackageFormat::Deb).unwrap();
+    assert_eq!(art.filename, "demo-app_1.2.3_arm64.deb");
+    let archive = ar::ArArchive::parse(&art.bytes).unwrap();
+    let members = archive.entries();
+    assert_eq!(members.len(), 3);
+    assert_eq!(members[0].name, "debian-binary");
+    assert_eq!(members[0].data, b"2.0\n");
+    assert_eq!(members[1].name, "control.tar.gz");
+    assert_eq!(members[2].name, "data.tar.gz");
+
+    let mut control_tar = Vec::new();
+    GzDecoder::new(members[1].data.as_slice())
+        .read_to_end(&mut control_tar)
+        .unwrap();
+    let control_text = String::from_utf8_lossy(&control_tar);
+    assert!(control_text.contains("Package: demo-app\n"));
+    assert!(control_text.contains("Section: games\n"));
+    assert!(control_text.contains("Recommends: vulkan-tools\n"));
+    assert!(control_text.contains("Provides: demo-app-virtual\n"));
+    assert!(control_text.contains("Architecture: arm64\n"));
+    assert!(control_text.contains("./postinst"));
+    assert!(control_text.contains("echo installed"));
+}
+
+#[cfg(feature = "rpm")]
+#[test]
+fn test_build_rpm() {
+    let spec = sample_spec().with_rpm(
+        RpmOptions::default()
+            .with_release("2")
+            .with_epoch(1)
+            .with_group("Amusements/Games")
+            .with_packager("Fero Team <ci@example.com>")
+            .with_provides(vec!["demo-app-cap".to_string()])
+            .with_post_install("echo rpm-installed"),
+    );
+    let art = Packager::build(&spec, PackageFormat::Rpm).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-2.aarch64.rpm");
+    assert_eq!(&art.bytes[0..4], &[0xed, 0xab, 0xee, 0xdb]);
+    assert_eq!(&art.bytes[96..100], &[0x8e, 0xad, 0xe8, 0x01]);
+    assert!(art.bytes.windows(18).any(|w| w == b"echo rpm-installed"));
+}
+
+#[cfg(feature = "dmg")]
+#[test]
+fn test_build_dmg() {
+    let spec = sample_spec().with_dmg(
+        DmgOptions::standard()
+            .with_volume_name("Demo Volume")
+            .with_min_system_version("12.0")
+            .with_category("public.app-category.games")
+            .with_copyright("Copyright 2026 Fero")
+            .with_plist_entry("NSSupportsAutomaticGraphicsSwitching", "true"),
+    );
+    let plist = packager::dmg::render_info_plist(&spec, true);
+    assert!(plist.contains("public.app-category.games"));
+    assert!(plist.contains("Copyright 2026 Fero"));
+    assert!(plist.contains("NSSupportsAutomaticGraphicsSwitching"));
+    let art = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-aarch64.dmg");
+    assert!(art.bytes.len() > 512);
+    assert_eq!(
+        &art.bytes[art.bytes.len() - 512..art.bytes.len() - 508],
+        b"koly"
+    );
+}
+
+#[cfg(feature = "appimage")]
+#[test]
+fn test_build_appimage() {
+    let mut fake_elf = vec![0u8; 128];
+    fake_elf[0..4].copy_from_slice(b"\x7fELF");
+    let spec = sample_spec().with_appimage(
+        AppImageOptions::default()
+            .with_runtime(fake_elf)
+            .with_categories(vec!["Game".to_string()])
+            .with_custom_apprun(b"#!/bin/sh\necho custom-apprun\n".to_vec())
+            .with_desktop_entry("StartupWMClass", "demo-app"),
+    );
+
+    let art = Packager::build(&spec, PackageFormat::AppImage).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-aarch64.AppImage");
+    assert_eq!(&art.bytes[0..4], b"\x7fELF");
+    assert_eq!(&art.bytes[8..11], b"AI\x02");
+    assert_eq!(&art.bytes[128..132], b"hsqs");
+}
+
+#[cfg(feature = "msi")]
+#[test]
+fn test_build_msi() {
+    let mut spec = sample_spec().with_arch(TargetArch::X86_64).with_msi(
+        MsiOptions::default()
+            .with_install_dir_name("DemoAppFolder")
+            .with_language_id(2052)
+            .with_desktop_shortcut(true)
+            .with_property("ARPURLINFOABOUT", "https://example.com/demo"),
+    );
+    spec.binary_data = minimal_pe64();
+
+    let art = Packager::build(&spec, PackageFormat::Msi).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-x86_64.msi");
+    assert_eq!(
+        &art.bytes[0..8],
+        &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+    );
+
+    let archive = cfb::CfbArchive::parse(&art.bytes).unwrap();
+    assert!(archive.contains("\u{0005}SummaryInformation"));
+    let cab_stream = archive.stream("data.cab").unwrap();
+    assert_eq!(&cab_stream[0..4], b"MSCF");
+
+    let g1 = packager::msi::deterministic_guid("upgrade:com.example.demo-app");
+    let g2 = packager::msi::deterministic_guid("upgrade:com.example.demo-app");
+    assert_eq!(g1, g2);
+    assert!(g1.starts_with('{') && g1.ends_with('}') && g1.len() == 38);
+}
+
+#[cfg(not(feature = "msi"))]
+#[test]
+fn test_disabled_format_returns_error() {
+    let spec = sample_spec();
+    let err = Packager::build(&spec, PackageFormat::Msi).unwrap_err();
+    assert!(err.to_string().contains("not enabled"));
+}
+
+#[cfg(all(target_os = "macos", feature = "dmg"))]
+#[test]
+fn test_macos_real_hdiutil_and_codesign() {
+    use std::process::Command;
+
+    fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
+        let prog = program.to_string();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        std::task::block_on(async move {
+            let mut cmd = Command::new(&prog);
+            for a in &owned {
+                cmd.arg(a);
+            }
+            cmd.output().await.unwrap()
+        })
+    }
+
+    let tmp_dir = std::env::temp_dir().join("fero_packager_macos_verify");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Test real Mach-O 64-bit ad-hoc signing on the host's own executable!
+    let self_exe = std::env::current_exe().unwrap();
+    let self_bytes = std::fs::read(&self_exe).unwrap();
+    assert!(macho_sign::MachoSigner::is_macho64(&self_bytes));
+    let signed =
+        macho_sign::MachoSigner::adhoc_sign(&self_bytes, "com.fero.packager.verify").unwrap();
+    let signed_path = tmp_dir.join("signed-bin");
+    std::fs::write(&signed_path, &signed).unwrap();
+    let signed_str = signed_path.to_string_lossy().to_string();
+
+    let cs_out = run_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--strict", "--verbose=4", &signed_str],
+    );
+    assert!(
+        cs_out.status.success(),
+        "codesign --verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cs_out.stdout),
+        String::from_utf8_lossy(&cs_out.stderr)
+    );
+
+    // 2. Build a real DMG containing the signed Mach-O executable + icon + resources and verify
+    //    with Apple's native `hdiutil verify` and `hdiutil attach`.
+    let spec = PackageSpec::new("demo-app", "1.2.3", self_bytes)
+        .with_display_name("Demo App")
+        .with_identifier("com.example.demo-app")
+        .with_gui(true)
+        .with_arch(TargetArch::host())
+        .with_icon_png(sample_png_icon())
+        .add_resource("mods/base/config.txt", b"difficulty=standard\n".to_vec());
+
+    let art = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    let dmg_path = art.write_to_dir(&tmp_dir).unwrap();
+    let dmg_str = dmg_path.to_string_lossy().to_string();
+
+    let verify = run_cmd("/usr/bin/hdiutil", &["verify", &dmg_str]);
+    assert!(
+        verify.status.success(),
+        "hdiutil verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let mount_point = tmp_dir.join("mnt");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let mnt_str = mount_point.to_string_lossy().to_string();
+    let attach = run_cmd(
+        "/usr/bin/hdiutil",
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            &mnt_str,
+            &dmg_str,
+        ],
+    );
+    assert!(
+        attach.status.success(),
+        "hdiutil attach failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&attach.stdout),
+        String::from_utf8_lossy(&attach.stderr)
+    );
+
+    let plist_path = mount_point.join("Demo App.app/Contents/Info.plist");
+    let res_path = mount_point.join("Demo App.app/Contents/Resources/mods/base/config.txt");
+    let icns_path = mount_point.join("Demo App.app/Contents/Resources/AppIcon.icns");
+    let bin_path = mount_point.join("Demo App.app/Contents/MacOS/demo-app");
+    let apps_link = mount_point.join("Applications");
+
+    assert!(bin_path.is_file());
+
+    let plist_text = std::fs::read_to_string(&plist_path).unwrap();
+    let res_text = std::fs::read_to_string(&res_path).unwrap();
+    let icns_bytes = std::fs::read(&icns_path).unwrap();
+    let link_target = std::fs::read_link(&apps_link).unwrap();
+    let app_path = mount_point.join("Demo App.app");
+    let app_str = app_path.to_string_lossy().to_string();
+    let cs_mounted = run_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=4", &app_str],
+    );
+
+    let _ = run_cmd("/usr/bin/hdiutil", &["detach", &mnt_str]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(plist_text.contains("<string>com.example.demo-app</string>"));
+    assert_eq!(res_text, "difficulty=standard\n");
+    assert_eq!(&icns_bytes[0..4], b"icns");
+    assert_eq!(link_target.to_string_lossy(), "/Applications");
+    assert!(
+        cs_mounted.status.success(),
+        "mounted binary codesign verify failed: {}",
+        String::from_utf8_lossy(&cs_mounted.stderr)
+    );
+}
