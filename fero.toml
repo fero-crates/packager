@@ -1,6 +1,6 @@
 [package]
 name = "packager"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure-Fero cross-platform application packager supporting Windows MSI, macOS DMG, and Linux DEB, RPM, and AppImage"
 license = "MIT"
 repository = "https://github.com/fero-crates/packager"

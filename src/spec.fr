@@ -671,6 +671,57 @@ impl AppImageOptions {
     }
 }
 
+/// Localized desktop and bundle metadata for a single locale.
+///
+/// Pass instances to [`PackageSpec::with_localization`] to emit localized application
+/// metadata across platforms:
+///
+/// - **macOS (`.dmg`)**: `Contents/Resources/<lproj>.lproj/InfoPlist.strings`,
+///   `CFBundleLocalizations`, and `LSHasLocalizedDisplayName`.
+/// - **Linux (`.deb`, `.rpm`, `.AppImage`)**: `Name[<locale>]` and `Comment[<locale>]` keys inside
+///   the FreeDesktop `.desktop` entry.
+/// - **Windows (`.msi`)**: Applied automatically when [`MsiOptions::language_id`] matches the
+///   configured locale.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalizedMetadata {
+    /// Localized human-readable display name (e.g. `"星光堡垒"`).
+    pub name: Option<String>,
+    /// Localized short description / desktop entry comment.
+    pub description: Option<String>,
+    /// Optional localized copyright string (macOS `NSHumanReadableCopyright`).
+    pub copyright: Option<String>,
+}
+
+impl LocalizedMetadata {
+    /// Creates an empty [`LocalizedMetadata`] entry.
+    pub fn new() -> LocalizedMetadata {
+        LocalizedMetadata::default()
+    }
+
+    /// Sets the localized application display name.
+    pub fn with_name(mut self, name: &str) -> LocalizedMetadata {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// Sets the localized short description / desktop comment.
+    pub fn with_description(mut self, description: &str) -> LocalizedMetadata {
+        self.description = Some(description.to_string());
+        self
+    }
+
+    /// Sets the localized copyright notice (macOS `NSHumanReadableCopyright`).
+    pub fn with_copyright(mut self, copyright: &str) -> LocalizedMetadata {
+        self.copyright = Some(copyright.to_string());
+        self
+    }
+
+    /// Returns `true` if no localized fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.description.is_none() && self.copyright.is_none()
+    }
+}
+
 /// Complete specification describing an application to package.
 #[derive(Clone, Debug)]
 pub struct PackageSpec {
@@ -690,6 +741,11 @@ pub struct PackageSpec {
     pub vendor: String,
     /// Homepage / repository URL.
     pub homepage: Option<String>,
+    /// Default / development locale tag (e.g. `"en"`, `"zh-CN"`). Defaults to `"en"`.
+    pub default_locale: Option<String>,
+    /// Per-locale desktop and bundle metadata keyed by BCP-47 / POSIX locale tag
+    /// (e.g. `"zh-CN"`, `"ja"`, `"fr"`).
+    pub localizations: BTreeMap<String, LocalizedMetadata>,
     /// Whether this target is a GUI application (controls macOS `.app` bundle layout,
     /// Linux `.desktop` `Terminal=false`, and Windows MSI shortcut creation; Windows PE
     /// subsystem remains controlled by `#![windows_subsystem]` in source code).
@@ -744,6 +800,8 @@ impl PackageSpec {
             license: "MIT".to_string(),
             vendor: "Fero Contributors".to_string(),
             homepage: None,
+            default_locale: None,
+            localizations: BTreeMap::new(),
             gui: false,
             arch: TargetArch::host(),
             binary_data,
@@ -796,6 +854,37 @@ impl PackageSpec {
     /// Sets the homepage / repository URL.
     pub fn with_homepage(mut self, homepage: &str) -> PackageSpec {
         self.homepage = Some(homepage.to_string());
+        self
+    }
+
+    /// Sets the default / development locale tag (e.g. `"en"`, `"zh-CN"`).
+    ///
+    /// Used as `CFBundleDevelopmentRegion` on macOS (defaulting to `"en"` when unset).
+    pub fn with_default_locale(mut self, locale: &str) -> PackageSpec {
+        self.default_locale = Some(locale.to_string());
+        self
+    }
+
+    /// Adds or updates localized desktop/bundle metadata for `locale` (e.g. `"zh-CN"`, `"ja"`).
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use packager::{LocalizedMetadata, PackageSpec};
+    ///
+    /// let spec = PackageSpec::new("my-app", "0.1.0", b"binary".to_vec())
+    ///     .with_display_name("My App")
+    ///     .with_default_locale("en")
+    ///     .with_localization(
+    ///         "zh-CN",
+    ///         LocalizedMetadata::new()
+    ///             .with_name("我的应用")
+    ///             .with_description("纯 Fero 打包的示例应用"),
+    ///     );
+    /// assert_eq!(spec.localizations["zh-CN"].name.as_deref(), Some("我的应用"));
+    /// ```
+    pub fn with_localization(mut self, locale: &str, metadata: LocalizedMetadata) -> PackageSpec {
+        self.localizations.insert(locale.to_string(), metadata);
         self
     }
 
@@ -895,6 +984,24 @@ impl PackageSpec {
             return Err(PackageError::InvalidSpec(
                 "binary_data must not be empty".to_string(),
             ));
+        }
+        if let Some(ref loc) = self.default_locale {
+            if !is_valid_locale_tag(loc) {
+                return Err(PackageError::InvalidSpec(
+                    format!(
+                    "invalid default_locale `{loc}`"
+                ),
+                ));
+            }
+        }
+        for loc in self.localizations.keys() {
+            if !is_valid_locale_tag(loc) {
+                return Err(PackageError::InvalidSpec(
+                    format!(
+                    "invalid localization locale `{loc}`"
+                ),
+                ));
+            }
         }
         for res in &self.resources {
             if res.rel_path.is_empty()
@@ -1033,6 +1140,213 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+pub(crate) fn is_valid_locale_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 64 {
+        return false;
+    }
+    let bytes = tag.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            prev_sep = false;
+        } else if b == b'-' || b == b'_' {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Converts a BCP-47 or POSIX locale tag into Apple's canonical `.lproj` identifier
+/// (e.g. `"zh-CN"` / `"zh_CN"` / `"zh-Hans-CN"` -> `"zh-Hans"`, `"zh-TW"` -> `"zh-Hant"`,
+/// `"pt_BR"` -> `"pt-BR"`, `"ja"` -> `"ja"`).
+#[cfg(any(feature = "dmg", test))]
+pub(crate) fn macos_lproj_name(locale: &str) -> String {
+    let parts: Vec<&str> = locale
+        .split(|c| c == '-' || c == '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "en".to_string();
+    }
+    let lang = parts[0].to_ascii_lowercase();
+    if lang == "zh" {
+        for &sub in &parts[1..] {
+            let lower = sub.to_ascii_lowercase();
+            if lower == "hans" || lower == "cn" || lower == "sg" {
+                return "zh-Hans".to_string();
+            }
+            if lower == "hant" || lower == "tw" || lower == "hk" || lower == "mo" {
+                return "zh-Hant".to_string();
+            }
+        }
+        return "zh".to_string();
+    }
+    let mut out = lang;
+    for &sub in &parts[1..] {
+        out.push('-');
+        if sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = sub.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                for c in chars {
+                    out.push(c.to_ascii_lowercase());
+                }
+            }
+        } else if sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push_str(&sub.to_ascii_uppercase());
+        } else {
+            out.push_str(sub);
+        }
+    }
+    out
+}
+
+/// Converts a BCP-47 or POSIX locale tag into a FreeDesktop `.desktop` POSIX locale key
+/// (e.g. `"zh-CN"` / `"zh-Hans"` / `"zh-Hans-CN"` -> `"zh_CN"`, `"zh-TW"` / `"zh-Hant"` ->
+/// `"zh_TW"`, `"pt-BR"` -> `"pt_BR"`, `"ja"` -> `"ja"`).
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage", test))]
+pub(crate) fn desktop_locale_name(locale: &str) -> String {
+    let parts: Vec<&str> = locale
+        .split(|c| c == '-' || c == '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "en".to_string();
+    }
+    let lang = parts[0].to_ascii_lowercase();
+    if parts.len() == 1 {
+        return lang;
+    }
+    let mut region: Option<String> = None;
+    let mut script: Option<String> = None;
+    for &sub in &parts[1..] {
+        if sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            region = Some(sub.to_ascii_uppercase());
+        } else if sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            script = Some(sub.to_ascii_lowercase());
+        }
+    }
+    if let Some(reg) = region {
+        return format!("{lang}_{reg}");
+    }
+    if lang == "zh" {
+        if let Some(ref sc) = script {
+            if sc == "hans" {
+                return "zh_CN".to_string();
+            }
+            if sc == "hant" {
+                return "zh_TW".to_string();
+            }
+        }
+    }
+    let mut out = lang;
+    for &sub in &parts[1..] {
+        out.push('_');
+        out.push_str(sub);
+    }
+    out
+}
+
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+pub(crate) fn render_desktop_entry(
+    spec: &PackageSpec,
+    icon_name: &str,
+    categories: &[String],
+    extra_entries: &BTreeMap<String, String>,
+) -> String {
+    let cats = if categories.is_empty() {
+        "Utility;".to_string()
+    } else {
+        let mut s = categories.join(";");
+        if !s.ends_with(';') {
+            s.push(';');
+        }
+        s
+    };
+    let comment = if spec.description.is_empty() {
+        first_line(&spec.display_name)
+    } else {
+        first_line(&spec.description)
+    };
+    let terminal = if spec.gui { "false" } else { "true" };
+
+    // Collect deduplicated localized names and comments ordered by POSIX locale key.
+    let mut loc_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut loc_comments: BTreeMap<String, String> = BTreeMap::new();
+    for (locale, meta) in &spec.localizations {
+        let key = desktop_locale_name(locale);
+        if let Some(ref name) = meta.name {
+            let line = first_line(name);
+            if !line.is_empty() {
+                loc_names
+                    .entry(key.clone())
+                    .or_insert_with(|| line.to_string());
+            }
+        }
+        if let Some(ref desc) = meta.description {
+            let line = first_line(desc);
+            if !line.is_empty() {
+                loc_comments.entry(key).or_insert_with(|| line.to_string());
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\nType=Application\nName=");
+    out.push_str(first_line(&spec.display_name));
+    out.push('\n');
+    for (loc, name) in &loc_names {
+        out.push_str("Name[");
+        out.push_str(loc);
+        out.push_str("]=");
+        out.push_str(name);
+        out.push('\n');
+    }
+    out.push_str("Comment=");
+    out.push_str(comment);
+    out.push('\n');
+    for (loc, desc) in &loc_comments {
+        out.push_str("Comment[");
+        out.push_str(loc);
+        out.push_str("]=");
+        out.push_str(desc);
+        out.push('\n');
+    }
+    out.push_str("Exec=");
+    out.push_str(&spec.binary_name);
+    out.push_str("\nIcon=");
+    out.push_str(icon_name);
+    out.push_str("\nTerminal=");
+    out.push_str(terminal);
+    out.push_str("\nCategories=");
+    out.push_str(&cats);
+    out.push('\n');
+    for (k, v) in extra_entries {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("").trim_end_matches('\r')
+}
+
 fn collect_dir_recursive(
     root: &Path,
     dir: &Path,
@@ -1070,4 +1384,53 @@ fn collect_dir_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_locale_tag_validation() {
+        assert!(is_valid_locale_tag("en"));
+        assert!(is_valid_locale_tag("zh-CN"));
+        assert!(is_valid_locale_tag("zh_Hans_CN"));
+        assert!(is_valid_locale_tag("pt-BR"));
+        assert!(!is_valid_locale_tag(""));
+        assert!(!is_valid_locale_tag("../etc"));
+        assert!(!is_valid_locale_tag("zh/CN"));
+        assert!(!is_valid_locale_tag("-en"));
+        assert!(!is_valid_locale_tag("en-"));
+        assert!(!is_valid_locale_tag("zh--CN"));
+    }
+
+    #[test]
+    fn test_macos_lproj_mapping() {
+        assert_eq!(macos_lproj_name("en"), "en");
+        assert_eq!(macos_lproj_name("en_us"), "en-US");
+        assert_eq!(macos_lproj_name("zh-CN"), "zh-Hans");
+        assert_eq!(macos_lproj_name("zh_CN"), "zh-Hans");
+        assert_eq!(macos_lproj_name("zh-SG"), "zh-Hans");
+        assert_eq!(macos_lproj_name("zh-Hans"), "zh-Hans");
+        assert_eq!(macos_lproj_name("zh-Hans-CN"), "zh-Hans");
+        assert_eq!(macos_lproj_name("zh-TW"), "zh-Hant");
+        assert_eq!(macos_lproj_name("zh-HK"), "zh-Hant");
+        assert_eq!(macos_lproj_name("zh-Hant-TW"), "zh-Hant");
+        assert_eq!(macos_lproj_name("ja"), "ja");
+        assert_eq!(macos_lproj_name("pt_br"), "pt-BR");
+    }
+
+    #[test]
+    fn test_desktop_locale_mapping() {
+        assert_eq!(desktop_locale_name("en"), "en");
+        assert_eq!(desktop_locale_name("ja"), "ja");
+        assert_eq!(desktop_locale_name("zh-CN"), "zh_CN");
+        assert_eq!(desktop_locale_name("zh-Hans"), "zh_CN");
+        assert_eq!(desktop_locale_name("zh-Hans-CN"), "zh_CN");
+        assert_eq!(desktop_locale_name("zh-TW"), "zh_TW");
+        assert_eq!(desktop_locale_name("zh-Hant"), "zh_TW");
+        assert_eq!(desktop_locale_name("zh-Hant-HK"), "zh_HK");
+        assert_eq!(desktop_locale_name("pt-BR"), "pt_BR");
+        assert_eq!(desktop_locale_name("en-US"), "en_US");
+    }
 }

@@ -437,39 +437,12 @@ fn split_abs_path(path: &str) -> (&str, &str) {
 }
 
 fn render_rpm_desktop(spec: &PackageSpec, icon_name: &str) -> String {
-    let cats = if spec.rpm.categories.is_empty() {
-        "Utility;".to_string()
-    } else {
-        let mut s = spec.rpm.categories.join(";");
-        if !s.ends_with(';') {
-            s.push(';');
-        }
-        s
-    };
-    let comment = if spec.description.is_empty() {
-        spec.display_name.as_str()
-    } else {
-        spec.description
-            .lines()
-            .next()
-            .unwrap_or_else(|| spec.display_name.as_str())
-    };
-    let terminal = if spec.gui { "false" } else { "true" };
-    let mut out = String::new();
-    out.push_str("[Desktop Entry]\nType=Application\nName=");
-    out.push_str(&spec.display_name);
-    out.push_str("\nComment=");
-    out.push_str(comment);
-    out.push_str("\nExec=");
-    out.push_str(&spec.binary_name);
-    out.push_str("\nIcon=");
-    out.push_str(icon_name);
-    out.push_str("\nTerminal=");
-    out.push_str(terminal);
-    out.push_str("\nCategories=");
-    out.push_str(&cats);
-    out.push('\n');
-    out
+    crate::spec::render_desktop_entry(
+        spec,
+        icon_name,
+        &spec.rpm.categories,
+        &std::collections::BTreeMap::new(),
+    )
 }
 
 fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {

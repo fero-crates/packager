@@ -72,6 +72,7 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
 
     let manufacturer = spec.msi.manufacturer.as_deref().unwrap_or(&spec.vendor);
     let msi_version = normalize_msi_version(&spec.version);
+    let (localized_name, localized_desc) = resolve_msi_localized_text(spec);
 
     let cab_mode = if spec.msi.compress {
         CabCompression::MsZip
@@ -109,7 +110,7 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         (
             "AppMenuFolder".to_string(),
             Some("ProgramMenuFolder".to_string()),
-            format_msi_short_long(&spec.display_name, "APPMENU"),
+            format_msi_short_long(localized_name, "APPMENU"),
         ),
         (
             "DesktopFolder".to_string(),
@@ -228,7 +229,7 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     let mut props: Vec<(String, String)> = vec![
         ("ProductCode".to_string(), product_code),
         ("UpgradeCode".to_string(), upgrade_code.clone()),
-        ("ProductName".to_string(), spec.display_name.clone()),
+        ("ProductName".to_string(), localized_name.to_string()),
         ("ProductVersion".to_string(), msi_version.clone()),
         ("Manufacturer".to_string(), manufacturer.to_string()),
         ("ProductLanguage".to_string(), lang_str),
@@ -283,8 +284,8 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         vec![
             MsiVal::Str("MainFeature".to_string()),
             MsiVal::Null,
-            MsiVal::Str(spec.display_name.clone()),
-            MsiVal::Str(spec.description.clone()),
+            MsiVal::Str(localized_name.to_string()),
+            MsiVal::Str(localized_desc.to_string()),
             MsiVal::Int16(1),
             MsiVal::Int16(1),
             MsiVal::Str("INSTALLDIR".to_string()),
@@ -428,11 +429,11 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
             ],
         );
 
-        let sc_name = format_msi_short_long(&spec.display_name, "APP");
-        let desc_val = if spec.description.is_empty() {
+        let sc_name = format_msi_short_long(localized_name, "APP");
+        let desc_val = if localized_desc.is_empty() {
             MsiVal::Null
         } else {
-            MsiVal::Str(spec.description.clone())
+            MsiVal::Str(localized_desc.to_string())
         };
         let icon_val = match icon_name {
             Some(ref n) => MsiVal::Str(n.clone()),
@@ -562,9 +563,9 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     cfb_w.set_root_clsid(MSI_CLSID);
 
     let summary = build_summary_information(
-        &spec.display_name,
+        localized_name,
         manufacturer,
-        &spec.description,
+        localized_desc,
         &format!("{};{}", spec.arch.msi_arch(), spec.msi.language_id),
         &package_code,
     );
@@ -842,8 +843,13 @@ fn build_summary_information(
         LpStr(&'a str),
     }
 
+    let codepage: i16 = if !title.is_ascii() || !author.is_ascii() || !comments.is_ascii() {
+        65001u16 as i16
+    } else {
+        1252
+    };
     let props: Vec<(u32, PropVal<'_>)> = vec![
-        (1, PropVal::I2(1252)),
+        (1, PropVal::I2(codepage)),
         (2, PropVal::LpStr("Installation Database")),
         (3, PropVal::LpStr(title)),
         (4, PropVal::LpStr(author)),
@@ -928,4 +934,58 @@ fn normalize_msi_version(raw: &str) -> String {
         parts[1].min(255),
         parts[2].min(65535)
     )
+}
+
+fn lcid_locale_candidates(lcid: u16) -> &'static [&'static str] {
+    match lcid {
+        1033 => &["en-us", "en"],
+        2057 => &["en-gb", "en"],
+        2052 => &["zh-cn", "zh-hans-cn", "zh-hans", "zh"],
+        4100 => &["zh-sg", "zh-hans-sg", "zh-hans", "zh"],
+        1028 => &["zh-tw", "zh-hant-tw", "zh-hant"],
+        3076 => &["zh-hk", "zh-hant-hk", "zh-hant"],
+        5124 => &["zh-mo", "zh-hant-mo", "zh-hant"],
+        1041 => &["ja-jp", "ja"],
+        1042 => &["ko-kr", "ko"],
+        1036 => &["fr-fr", "fr"],
+        1031 => &["de-de", "de"],
+        3082 | 1034 => &["es-es", "es"],
+        1046 => &["pt-br", "pt"],
+        2070 => &["pt-pt", "pt"],
+        1040 => &["it-it", "it"],
+        1049 => &["ru-ru", "ru"],
+        1043 => &["nl-nl", "nl"],
+        1045 => &["pl-pl", "pl"],
+        1055 => &["tr-tr", "tr"],
+        1053 => &["sv-se", "sv"],
+        1066 => &["vi-vn", "vi"],
+        1054 => &["th-th", "th"],
+        _ => &[],
+    }
+}
+
+fn resolve_msi_localized_text(spec: &PackageSpec) -> (&str, &str) {
+    if spec.localizations.is_empty() {
+        return (&spec.display_name, &spec.description);
+    }
+    let candidates = lcid_locale_candidates(spec.msi.language_id);
+    for &cand in candidates {
+        for (loc, meta) in &spec.localizations {
+            let norm = loc.replace('_', "-").to_ascii_lowercase();
+            if norm == cand {
+                let name = meta
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&spec.display_name);
+                let desc = meta
+                    .description
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&spec.description);
+                return (name, desc);
+            }
+        }
+    }
+    (&spec.display_name, &spec.description)
 }

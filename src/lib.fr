@@ -52,16 +52,16 @@ pub mod rpm;
 
 pub use error::{PackageError, Result};
 pub use spec::{
-    AppImageOptions, DebOptions, DmgOptions, MsiOptions, PackageArtifact, PackageFormat,
-    PackageSpec, ResourceFile, RpmOptions, TargetArch, TargetOs,
+    AppImageOptions, DebOptions, DmgOptions, LocalizedMetadata, MsiOptions, PackageArtifact,
+    PackageFormat, PackageSpec, ResourceFile, RpmOptions, TargetArch, TargetOs,
 };
 
 /// Commonly used types for building installer packages.
 pub mod prelude {
     pub use crate::{
-        AppImageOptions, DebOptions, DmgOptions, MsiOptions, PackageArtifact, PackageError,
-        PackageFormat, PackageSpec, Packager, ResourceFile, Result, RpmOptions, TargetArch,
-        TargetOs,
+        AppImageOptions, DebOptions, DmgOptions, LocalizedMetadata, MsiOptions, PackageArtifact,
+        PackageError, PackageFormat, PackageSpec, Packager, ResourceFile, Result, RpmOptions,
+        TargetArch, TargetOs,
     };
 }
 

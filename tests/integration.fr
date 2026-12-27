@@ -420,3 +420,189 @@ fn macos_universal_dmg_passes_native_codesign_verify() {
         String::from_utf8_lossy(&cs_mounted.stderr)
     );
 }
+
+#[cfg(feature = "deb")]
+#[test]
+fn test_localized_deb_desktop_entry() {
+    use std::io::Read;
+
+    use compress::read::GzDecoder;
+
+    let spec = sample_spec()
+        .with_default_locale("en")
+        .with_localization(
+            "zh-CN",
+            LocalizedMetadata::new()
+                .with_name("示例应用")
+                .with_description("纯 Fero 打包的示例应用"),
+        )
+        .with_localization(
+            "ja",
+            LocalizedMetadata::new()
+                .with_name("デモアプリ")
+                .with_description("純Feroパッケージアプリ"),
+        );
+
+    let art = Packager::build(&spec, PackageFormat::Deb).unwrap();
+    let archive = ar::ArArchive::parse(&art.bytes).unwrap();
+    let mut data_tar = Vec::new();
+    GzDecoder::new(archive.entries()[2].data.as_slice())
+        .read_to_end(&mut data_tar)
+        .unwrap();
+    let data_text = String::from_utf8_lossy(&data_tar);
+    assert!(data_text.contains("Name=Demo App\n"));
+    assert!(data_text.contains("Name[ja]=デモアプリ\n"));
+    assert!(data_text.contains("Name[zh_CN]=示例应用\n"));
+    assert!(data_text.contains("Comment[ja]=純Feroパッケージアプリ\n"));
+    assert!(data_text.contains("Comment[zh_CN]=纯 Fero 打包的示例应用\n"));
+}
+
+#[cfg(feature = "dmg")]
+#[test]
+fn test_localized_dmg_info_plist_and_strings() {
+    let spec = sample_spec()
+        .with_default_locale("en")
+        .with_dmg(DmgOptions::standard().with_copyright("Copyright 2026 Fero"))
+        .with_localization(
+            "zh-CN",
+            LocalizedMetadata::new()
+                .with_name("示例应用")
+                .with_copyright("版权所有 2026 Fero"),
+        )
+        .with_localization("ja", LocalizedMetadata::new().with_name("デモアプリ"));
+
+    let plist = packager::dmg::render_info_plist(&spec, true);
+    assert!(plist.contains("<key>CFBundleDevelopmentRegion</key>\n\t<string>en</string>"));
+    assert!(plist.contains("<key>LSHasLocalizedDisplayName</key>\n\t<true/>"));
+    assert!(plist.contains("<key>CFBundleLocalizations</key>"));
+    assert!(plist.contains("<string>en</string>"));
+    assert!(plist.contains("<string>zh-Hans</string>"));
+    assert!(plist.contains("<string>ja</string>"));
+
+    let strings = packager::dmg::render_info_plist_strings("示例 \"应用\"", Some("版权所有 2026"));
+    assert!(strings.contains("\"CFBundleDisplayName\" = \"示例 \\\"应用\\\"\";\n"));
+    assert!(strings.contains("\"CFBundleName\" = \"示例 \\\"应用\\\"\";\n"));
+    assert!(strings.contains("\"NSHumanReadableCopyright\" = \"版权所有 2026\";\n"));
+
+    let art = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    assert!(art.bytes.len() > 512);
+    assert_eq!(
+        &art.bytes[art.bytes.len() - 512..art.bytes.len() - 508],
+        b"koly"
+    );
+}
+
+#[cfg(feature = "msi")]
+#[test]
+fn test_localized_msi_matching_lcid() {
+    let mut spec = sample_spec()
+        .with_arch(TargetArch::X86_64)
+        .with_msi(MsiOptions::default().with_language_id(2052))
+        .with_localization(
+            "zh-CN",
+            LocalizedMetadata::new()
+                .with_name("示例应用")
+                .with_description("纯 Fero 打包的示例应用"),
+        );
+    spec.binary_data = minimal_pe64();
+
+    let art = Packager::build(&spec, PackageFormat::Msi).unwrap();
+    let archive = cfb::CfbArchive::parse(&art.bytes).unwrap();
+    let summary = archive.stream("\u{0005}SummaryInformation").unwrap();
+    assert!(
+        summary.windows("示例应用".len()).any(|w| w == "示例应用".as_bytes()),
+        "expected localized Chinese product name in MSI SummaryInformation"
+    );
+}
+
+#[test]
+fn test_invalid_locale_tag_rejected() {
+    let spec = sample_spec().with_localization("../bad", LocalizedMetadata::new().with_name("X"));
+    assert!(spec.validate().is_err());
+}
+
+#[cfg(all(target_os = "macos", feature = "dmg"))]
+#[test]
+fn macos_localized_dmg_passes_native_codesign_verify() {
+    let self_exe = std::env::current_exe().unwrap();
+    let self_bytes = std::fs::read(&self_exe).unwrap();
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fero_packager_l10n_macos_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let spec = PackageSpec::new("l10n-demo", "1.0.0", self_bytes)
+        .with_display_name("L10n Demo")
+        .with_identifier("com.example.l10n-demo")
+        .with_gui(true)
+        .with_arch(TargetArch::host())
+        .with_icon_png(sample_png_icon())
+        .with_default_locale("en")
+        .with_dmg(DmgOptions::standard().with_copyright("Copyright 2026 Fero"))
+        .with_localization(
+            "zh-CN",
+            LocalizedMetadata::new()
+                .with_name("多语言示例")
+                .with_copyright("版权所有 2026 Fero"),
+        )
+        .with_localization("ja", LocalizedMetadata::new().with_name("多言語デモ"));
+
+    let art = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    let dmg_path = art.write_to_dir(&tmp_dir).unwrap();
+    let dmg_str = dmg_path.to_string_lossy().to_string();
+
+    let mount_point = tmp_dir.join("mnt");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let mnt_str = mount_point.to_string_lossy().to_string();
+    let attach = run_cmd(
+        "/usr/bin/hdiutil",
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            &mnt_str,
+            &dmg_str,
+        ],
+    );
+    assert!(
+        attach.status.success(),
+        "hdiutil attach failed: {}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+
+    let app_path = mount_point.join("L10n Demo.app");
+    let app_str = app_path.to_string_lossy().to_string();
+    let en_strings =
+        std::fs::read_to_string(app_path.join("Contents/Resources/en.lproj/InfoPlist.strings"))
+            .unwrap();
+    let zh_strings = std::fs::read_to_string(
+        app_path.join("Contents/Resources/zh-Hans.lproj/InfoPlist.strings"),
+    )
+    .unwrap();
+    let ja_strings =
+        std::fs::read_to_string(app_path.join("Contents/Resources/ja.lproj/InfoPlist.strings"))
+            .unwrap();
+    let plist_text = std::fs::read_to_string(app_path.join("Contents/Info.plist")).unwrap();
+    let cs_mounted = run_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=4", &app_str],
+    );
+
+    let _ = run_cmd("/usr/bin/hdiutil", &["detach", &mnt_str]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(en_strings.contains("\"CFBundleDisplayName\" = \"L10n Demo\";"));
+    assert!(zh_strings.contains("\"CFBundleDisplayName\" = \"多语言示例\";"));
+    assert!(zh_strings.contains("\"NSHumanReadableCopyright\" = \"版权所有 2026 Fero\";"));
+    assert!(ja_strings.contains("\"CFBundleDisplayName\" = \"多言語デモ\";"));
+    assert!(plist_text.contains("<key>CFBundleLocalizations</key>"));
+    assert!(plist_text.contains("<string>zh-Hans</string>"));
+    assert!(
+        cs_mounted.status.success(),
+        "Localized .app codesign --verify --deep --strict failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cs_mounted.stdout),
+        String::from_utf8_lossy(&cs_mounted.stderr)
+    );
+}

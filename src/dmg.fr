@@ -1,6 +1,8 @@
 //! Pure-Fero macOS `.dmg` installer builder (`.app` bundle + `Info.plist` + `.icns` + ad-hoc
 //! Mach-O bundle code signing + HFS+ volume + UDIF UDZO disk image).
 
+use std::collections::BTreeMap;
+
 use crypto::{
     sha1::Sha1,
     sha2::{Digest, Sha256},
@@ -10,7 +12,9 @@ use icns::IcnsImage;
 use macho_sign::{BundleHashes, MachoSigner};
 use udif::UdifImage;
 
-use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result};
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, spec::macos_lproj_name,
+};
 
 /// Combines one or more 64-bit Mach-O architecture slices (for example `x86_64` and `arm64`) into
 /// a Universal2 Fat Mach-O binary (`0xCAFEBABE`) aligned to 16 KiB pages without external tools.
@@ -51,6 +55,41 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
         }
         for res in &spec.resources {
             bundle_resources.push((res.rel_path.clone(), res.mode, res.data.clone()));
+        }
+        if !spec.localizations.is_empty() {
+            let dev_region = macos_lproj_name(spec.default_locale.as_deref().unwrap_or("en"));
+            let mut lproj_entries: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+            lproj_entries.insert(
+                dev_region,
+                (spec.display_name.clone(), spec.dmg.copyright.clone()),
+            );
+            for (locale, meta) in &spec.localizations {
+                let lproj = macos_lproj_name(locale);
+                let name = meta
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| spec.display_name.as_str())
+                    .to_string();
+                let copyright = meta
+                    .copyright
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| spec.dmg.copyright.clone());
+                lproj_entries.insert(lproj, (name, copyright));
+            }
+            for (lproj, (name, copyright)) in lproj_entries {
+                let rel = format!("{lproj}.lproj/InfoPlist.strings");
+                if !bundle_resources
+                    .iter()
+                    .any(|(existing, _, _)| existing == &rel)
+                {
+                    let strings_data =
+                        render_info_plist_strings(&name, copyright.as_deref()).into_bytes();
+                    bundle_resources.push((rel, 0o644, strings_data));
+                }
+            }
         }
         bundle_resources.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -135,6 +174,7 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
 /// Renders a standard macOS `Contents/Info.plist` for `spec`.
 pub fn render_info_plist(spec: &PackageSpec, has_icon: bool) -> String {
     let min_ver = spec.dmg.min_system_version.as_deref().unwrap_or("11.0");
+    let dev_region = macos_lproj_name(spec.default_locale.as_deref().unwrap_or("en"));
     let disp = xml_escape(&spec.display_name);
     let bin = xml_escape(&spec.binary_name);
     let ident = xml_escape(&spec.identifier);
@@ -147,7 +187,11 @@ pub fn render_info_plist(spec: &PackageSpec, has_icon: bool) -> String {
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
     );
     out.push_str("<plist version=\"1.0\">\n<dict>\n");
-    push_plist_kv(&mut out, "CFBundleDevelopmentRegion", "en");
+    push_plist_kv(
+        &mut out,
+        "CFBundleDevelopmentRegion",
+        &xml_escape(&dev_region),
+    );
     push_plist_kv(&mut out, "CFBundleDisplayName", &disp);
     push_plist_kv(&mut out, "CFBundleExecutable", &bin);
     if has_icon {
@@ -155,10 +199,29 @@ pub fn render_info_plist(spec: &PackageSpec, has_icon: bool) -> String {
     }
     push_plist_kv(&mut out, "CFBundleIdentifier", &ident);
     push_plist_kv(&mut out, "CFBundleInfoDictionaryVersion", "6.0");
+    if !spec.localizations.is_empty() {
+        let mut locs: Vec<String> = vec![dev_region.clone()];
+        for locale in spec.localizations.keys() {
+            let lproj = macos_lproj_name(locale);
+            if !locs.contains(&lproj) {
+                locs.push(lproj);
+            }
+        }
+        out.push_str("\t<key>CFBundleLocalizations</key>\n\t<array>\n");
+        for loc in &locs {
+            out.push_str("\t\t<string>");
+            out.push_str(&xml_escape(loc));
+            out.push_str("</string>\n");
+        }
+        out.push_str("\t</array>\n");
+    }
     push_plist_kv(&mut out, "CFBundleName", &disp);
     push_plist_kv(&mut out, "CFBundlePackageType", "APPL");
     push_plist_kv(&mut out, "CFBundleShortVersionString", &ver);
     push_plist_kv(&mut out, "CFBundleVersion", &ver);
+    if !spec.localizations.is_empty() {
+        out.push_str("\t<key>LSHasLocalizedDisplayName</key>\n\t<true/>\n");
+    }
     push_plist_kv(&mut out, "LSMinimumSystemVersion", &min_v);
     if let Some(ref cat) = spec.dmg.category {
         push_plist_kv(&mut out, "LSApplicationCategoryType", &xml_escape(cat));
@@ -172,6 +235,49 @@ pub fn render_info_plist(spec: &PackageSpec, has_icon: bool) -> String {
     out.push_str("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n");
     out.push_str("</dict>\n</plist>\n");
     out
+}
+
+/// Renders a UTF-8 macOS `InfoPlist.strings` file for a `.lproj` bundle localization directory.
+pub fn render_info_plist_strings(display_name: &str, copyright: Option<&str>) -> String {
+    let mut out = String::new();
+    let name_esc = escape_strings_value(display_name);
+    out.push_str("\"CFBundleDisplayName\" = \"");
+    out.push_str(&name_esc);
+    out.push_str("\";\n");
+    out.push_str("\"CFBundleName\" = \"");
+    out.push_str(&name_esc);
+    out.push_str("\";\n");
+    if let Some(copy) = copyright {
+        if !copy.is_empty() {
+            out.push_str("\"NSHumanReadableCopyright\" = \"");
+            out.push_str(&escape_strings_value(copy));
+            out.push_str("\";\n");
+        }
+    }
+    out
+}
+
+fn escape_strings_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_optional_lproj_resource(rel: &str) -> bool {
+    if rel.starts_with("Base.lproj/") {
+        return false;
+    }
+    rel.find(".lproj/")
+        .is_some_and(|idx| idx > 0 && !rel[..idx].contains('/'))
 }
 
 /// Renders an Apple v2 `Contents/_CodeSignature/CodeResources` XML plist sealing all files under
@@ -190,9 +296,17 @@ fn render_code_resources(resources: &[(String, u32, Vec<u8>)]) -> String {
         let sha1_b64 = encode_base64(&Sha1::digest(data));
         out.push_str("\t\t<key>Resources/");
         out.push_str(&xml_escape(rel));
-        out.push_str("</key>\n\t\t<data>\n\t\t");
-        out.push_str(&sha1_b64);
-        out.push_str("\n\t\t</data>\n");
+        if is_optional_lproj_resource(rel) {
+            out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash</key>\n\t\t\t<data>\n\t\t\t");
+            out.push_str(&sha1_b64);
+            out.push_str(
+                "\n\t\t\t</data>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n",
+            );
+        } else {
+            out.push_str("</key>\n\t\t<data>\n\t\t");
+            out.push_str(&sha1_b64);
+            out.push_str("\n\t\t</data>\n");
+        }
     }
     out.push_str("\t</dict>\n");
 
@@ -202,9 +316,17 @@ fn render_code_resources(resources: &[(String, u32, Vec<u8>)]) -> String {
         let sha256_b64 = encode_base64(&Sha256::digest(data));
         out.push_str("\t\t<key>Resources/");
         out.push_str(&xml_escape(rel));
-        out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t");
-        out.push_str(&sha256_b64);
-        out.push_str("\n\t\t\t</data>\n\t\t</dict>\n");
+        if is_optional_lproj_resource(rel) {
+            out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t");
+            out.push_str(&sha256_b64);
+            out.push_str(
+                "\n\t\t\t</data>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n",
+            );
+        } else {
+            out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t");
+            out.push_str(&sha256_b64);
+            out.push_str("\n\t\t\t</data>\n\t\t</dict>\n");
+        }
     }
     out.push_str("\t</dict>\n");
 
