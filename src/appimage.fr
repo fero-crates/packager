@@ -3,12 +3,18 @@
 use squashfs::SquashFsBuilder;
 
 use crate::{
-    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, spec::sanitize_identifier,
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch,
+    spec::sanitize_identifier,
 };
 
 /// Builds the SquashFS v4 `AppDir` payload for an AppImage without prepending a runtime ELF.
 pub fn build_appimage_squashfs(spec: &PackageSpec) -> Result<Vec<u8>> {
     spec.validate()?;
+    if spec.arch == TargetArch::Universal {
+        return Err(PackageError::InvalidSpec(
+            "TargetArch::Universal is only supported for macOS DMG packages".to_string(),
+        ));
+    }
 
     let pkg_id = sanitize_identifier(&spec.package_name);
     let mut sq = SquashFsBuilder::new();

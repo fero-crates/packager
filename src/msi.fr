@@ -8,7 +8,7 @@ use crypto::sha1::{Digest, Sha1};
 use ico::IcoImage;
 use pe_res::PeImage;
 
-use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result};
+use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch};
 
 const MSI_CLSID: [u8; 16] = [
     0x84, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -25,6 +25,11 @@ const COL_BINARY: i16 = 0x0900;
 /// Builds a Windows Installer (`.msi`) package from `spec`.
 pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
+    if spec.arch == TargetArch::Universal {
+        return Err(PackageError::InvalidSpec(
+            "TargetArch::Universal is only supported for macOS DMG packages".to_string(),
+        ));
+    }
 
     let mut exe_bytes = spec.binary_data.clone();
     let ico_bytes = match spec.icon_png {

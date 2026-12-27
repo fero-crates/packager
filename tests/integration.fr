@@ -197,22 +197,21 @@ fn test_disabled_format_returns_error() {
 }
 
 #[cfg(all(target_os = "macos", feature = "dmg"))]
+#[cfg(target_os = "macos")]
+fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
+    let prog = program.to_string();
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    std::task::block_on(async move {
+        let mut cmd = std::process::Command::new(&prog);
+        for a in &owned {
+            cmd.arg(a);
+        }
+        cmd.output().await.unwrap()
+    })
+}
+
 #[test]
 fn test_macos_real_hdiutil_and_codesign() {
-    use std::process::Command;
-
-    fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
-        let prog = program.to_string();
-        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        std::task::block_on(async move {
-            let mut cmd = Command::new(&prog);
-            for a in &owned {
-                cmd.arg(a);
-            }
-            cmd.output().await.unwrap()
-        })
-    }
-
     let tmp_dir = std::env::temp_dir().join("fero_packager_macos_verify");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -310,6 +309,114 @@ fn test_macos_real_hdiutil_and_codesign() {
     assert!(
         cs_mounted.status.success(),
         "mounted binary codesign verify failed: {}",
+        String::from_utf8_lossy(&cs_mounted.stderr)
+    );
+}
+
+#[test]
+fn dmg_universal_and_non_dmg_rejection() {
+    let mut x64 = vec![0u8; 8192];
+    x64[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    x64[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    x64[12..16].copy_from_slice(&2u32.to_le_bytes());
+    x64[16..20].copy_from_slice(&2u32.to_le_bytes());
+    x64[20..24].copy_from_slice(&144u32.to_le_bytes());
+    x64[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+    x64[36..40].copy_from_slice(&72u32.to_le_bytes());
+    x64[40..47].copy_from_slice(b"__TEXT\0");
+    x64[64..72].copy_from_slice(&4096u64.to_le_bytes());
+    x64[80..88].copy_from_slice(&4096u64.to_le_bytes());
+    x64[104..108].copy_from_slice(&0x19u32.to_le_bytes());
+    x64[108..112].copy_from_slice(&72u32.to_le_bytes());
+    x64[112..123].copy_from_slice(b"__LINKEDIT\0");
+    x64[136..144].copy_from_slice(&4096u64.to_le_bytes());
+    x64[144..152].copy_from_slice(&4096u64.to_le_bytes());
+    x64[152..160].copy_from_slice(&4096u64.to_le_bytes());
+
+    let mut arm64 = x64.clone();
+    arm64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+
+    let fat = packager::dmg::build_universal_binary(&[x64.as_slice(), arm64.as_slice()]).unwrap();
+    let spec = PackageSpec::new("uni-app", "2.0.0", fat)
+        .with_display_name("Uni App")
+        .with_identifier("com.example.uni-app")
+        .with_gui(true)
+        .with_arch(TargetArch::Universal)
+        .add_resource("hello.txt", b"hi\n".to_vec());
+
+    let dmg = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    assert_eq!(dmg.filename, "uni-app-2.0.0-universal.dmg");
+    assert!(&dmg.bytes[dmg.bytes.len() - 512..dmg.bytes.len() - 508] == b"koly");
+
+    assert!(Packager::build(&spec, PackageFormat::Deb).is_err());
+    assert!(Packager::build(&spec, PackageFormat::Rpm).is_err());
+    assert!(Packager::build(&spec, PackageFormat::Msi).is_err());
+    assert!(Packager::build(&spec, PackageFormat::AppImage).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_universal_dmg_passes_native_codesign_verify() {
+    let self_exe = std::env::current_exe().unwrap();
+    let self_bytes = std::fs::read(&self_exe).unwrap();
+    let fat_bytes = packager::dmg::build_universal_binary(&[self_bytes.as_slice()]).unwrap();
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fero_packager_univ_macos_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let spec = PackageSpec::new("uni-demo", "1.0.0", fat_bytes)
+        .with_display_name("Uni Demo")
+        .with_identifier("com.example.uni-demo")
+        .with_gui(true)
+        .with_arch(TargetArch::Universal)
+        .with_icon_png(sample_png_icon())
+        .add_resource("data/info.txt", b"universal\n".to_vec());
+
+    let art = Packager::build(&spec, PackageFormat::Dmg).unwrap();
+    assert_eq!(art.filename, "uni-demo-1.0.0-universal.dmg");
+    let dmg_path = art.write_to_dir(&tmp_dir).unwrap();
+    let dmg_str = dmg_path.to_string_lossy().to_string();
+
+    let mount_point = tmp_dir.join("mnt");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let mnt_str = mount_point.to_string_lossy().to_string();
+    let attach = run_cmd(
+        "/usr/bin/hdiutil",
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            &mnt_str,
+            &dmg_str,
+        ],
+    );
+    assert!(
+        attach.status.success(),
+        "hdiutil attach failed: {}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+
+    let app_path = mount_point.join("Uni Demo.app");
+    let app_str = app_path.to_string_lossy().to_string();
+    let cr_exists = app_path
+        .join("Contents/_CodeSignature/CodeResources")
+        .is_file();
+    let cs_mounted = run_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=4", &app_str],
+    );
+
+    let _ = run_cmd("/usr/bin/hdiutil", &["detach", &mnt_str]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(cr_exists, "expected Contents/_CodeSignature/CodeResources in Universal .app");
+    assert!(
+        cs_mounted.status.success(),
+        "Universal .app codesign --verify --deep --strict failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cs_mounted.stdout),
         String::from_utf8_lossy(&cs_mounted.stderr)
     );
 }

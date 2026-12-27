@@ -75,6 +75,11 @@ const PGP_HASHALGO_SHA256: u32 = 8;
 /// Builds a Red Hat / Fedora `.rpm` v4 binary package from `spec`.
 pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
+    if spec.arch == TargetArch::Universal {
+        return Err(PackageError::InvalidSpec(
+            "TargetArch::Universal is only supported for macOS DMG packages".to_string(),
+        ));
+    }
 
     let pkg_id = sanitize_identifier(&spec.package_name);
     let release = spec.rpm.release.as_deref().unwrap_or("1");
@@ -290,6 +295,7 @@ fn build_rpm_lead(name_ver_rel: &str, arch: TargetArch) -> [u8; 96] {
     let archnum: u16 = match arch {
         TargetArch::X86_64 => 1,
         TargetArch::Aarch64 => 19,
+        TargetArch::Universal => 0,
     };
     lead[8..10].copy_from_slice(&archnum.to_be_bytes());
     let nb = name_ver_rel.as_bytes();

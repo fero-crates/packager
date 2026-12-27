@@ -8,12 +8,18 @@ use crypto::md5::{Digest, Md5};
 use tar::TarWriter;
 
 use crate::{
-    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, spec::sanitize_identifier,
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch,
+    spec::sanitize_identifier,
 };
 
 /// Builds a Debian `.deb` binary package from `spec`.
 pub fn build_deb(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
+    if spec.arch == TargetArch::Universal {
+        return Err(PackageError::InvalidSpec(
+            "TargetArch::Universal is only supported for macOS DMG packages".to_string(),
+        ));
+    }
 
     let pkg_id = sanitize_deb_name(&spec.package_name);
     let bin_rel = format!("usr/bin/{}", spec.binary_name);

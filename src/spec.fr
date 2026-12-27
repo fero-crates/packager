@@ -56,6 +56,8 @@ pub enum TargetArch {
     X86_64,
     /// 64-bit ARM (`aarch64` / `arm64`).
     Aarch64,
+    /// macOS Universal2 fat binary (`x86_64` + `arm64`, supported by [`PackageFormat::Dmg`]).
+    Universal,
 }
 
 impl TargetArch {
@@ -64,35 +66,40 @@ impl TargetArch {
         host_arch()
     }
 
-    /// Debian architecture label (`"amd64"` or `"arm64"`).
+    /// Debian architecture label (`"amd64"`, `"arm64"`, or `"all"` for [`TargetArch::Universal`]).
     pub fn deb_arch(&self) -> &'static str {
         match self {
             TargetArch::X86_64 => "amd64",
             TargetArch::Aarch64 => "arm64",
+            TargetArch::Universal => "all",
         }
     }
 
-    /// RPM architecture label (`"x86_64"` or `"aarch64"`).
+    /// RPM architecture label (`"x86_64"`, `"aarch64"`, or `"noarch"` for
+    /// [`TargetArch::Universal`]).
     pub fn rpm_arch(&self) -> &'static str {
         match self {
             TargetArch::X86_64 => "x86_64",
             TargetArch::Aarch64 => "aarch64",
+            TargetArch::Universal => "noarch",
         }
     }
 
-    /// MSI summary template architecture (`"x64"` or `"Arm64"`).
+    /// MSI summary template architecture (`"x64"`, `"Arm64"`, or `"universal"`).
     pub fn msi_arch(&self) -> &'static str {
         match self {
             TargetArch::X86_64 => "x64",
             TargetArch::Aarch64 => "Arm64",
+            TargetArch::Universal => "universal",
         }
     }
 
-    /// Canonical lowercase architecture string (`"x86_64"` or `"aarch64"`).
+    /// Canonical lowercase architecture string (`"x86_64"`, `"aarch64"`, or `"universal"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             TargetArch::X86_64 => "x86_64",
             TargetArch::Aarch64 => "aarch64",
+            TargetArch::Universal => "universal",
         }
     }
 }

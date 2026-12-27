@@ -12,12 +12,18 @@ use udif::UdifImage;
 
 use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result};
 
+/// Combines one or more 64-bit Mach-O architecture slices (for example `x86_64` and `arm64`) into
+/// a Universal2 Fat Mach-O binary (`0xCAFEBABE`) aligned to 16 KiB pages without external tools.
+pub fn build_universal_binary(slices: &[&[u8]]) -> Result<Vec<u8>> {
+    MachoSigner::build_universal(slices).map_err(|e| PackageError::InvalidBinary(e.to_string()))
+}
+
 /// Builds a compressed macOS `.dmg` disk image from `spec`.
 ///
 /// When `spec.gui` is `true`, the image contains `<DisplayName>.app` (with `Contents/Info.plist`,
 /// `Contents/MacOS/<binary>`, optional `Contents/Resources/AppIcon.icns`, bundled resources under
 /// `Contents/Resources/`, and `Contents/_CodeSignature/CodeResources` when ad-hoc signing is
-/// enabled for a 64-bit Mach-O binary).
+/// enabled for a 64-bit or Universal2 Fat Mach-O binary).
 pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
 
@@ -48,7 +54,7 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
         }
         bundle_resources.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let sign_macho = spec.dmg.adhoc_sign && MachoSigner::is_macho64(&spec.binary_data);
+        let sign_macho = spec.dmg.adhoc_sign && MachoSigner::is_macho(&spec.binary_data);
         let (binary_bytes, code_resources_opt) = if sign_macho {
             let cr_bytes = render_code_resources(&bundle_resources).into_bytes();
             let info_digest = Sha256::digest(&plist_bytes);
@@ -99,7 +105,7 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
                 .map_err(|e| PackageError::Format(e.to_string()))?;
         }
     } else {
-        let binary_bytes = if spec.dmg.adhoc_sign && MachoSigner::is_macho64(&spec.binary_data) {
+        let binary_bytes = if spec.dmg.adhoc_sign && MachoSigner::is_macho(&spec.binary_data) {
             MachoSigner::adhoc_sign(&spec.binary_data, &spec.identifier)
                 .map_err(|e| PackageError::InvalidBinary(e.to_string()))?
         } else {
