@@ -950,9 +950,18 @@ impl PackageSpec {
     }
 
     /// Recursively loads all files under `src_dir` into `dest_prefix` inside the package.
+    ///
+    /// On Unix, files that their owner can execute stay executable. Links are followed; a link to
+    /// a directory that it is in is an error.
     pub fn add_resource_dir(mut self, src_dir: &Path, dest_prefix: &str) -> Result<PackageSpec> {
         let mut collected = Vec::new();
-        collect_dir_recursive(src_dir, src_dir, dest_prefix, &mut collected)?;
+        collect_dir_recursive(
+            src_dir,
+            src_dir,
+            dest_prefix,
+            &mut Vec::new(),
+            &mut collected,
+        )?;
         collected.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         self.resources.extend(collected);
         Ok(self)
@@ -980,6 +989,36 @@ impl PackageSpec {
                 "binary_name must not be empty".to_string(),
             ));
         }
+        // The name goes into paths, a shell script and desktop files.
+        if self.binary_name == "."
+            || self.binary_name == ".."
+            || self
+                .binary_name
+                .contains(|c: char| c.is_control() || "/\\\"$`".contains(c))
+        {
+            return Err(PackageError::InvalidSpec(
+                format!("invalid binary_name `{}`", self.binary_name.escape_debug()),
+            ));
+        }
+        if !self.version.chars().all(is_version_char) {
+            return Err(PackageError::InvalidSpec(
+                format!("invalid version `{}`", self.version.escape_debug()),
+            ));
+        }
+        check_line("display_name", &self.display_name)?;
+        check_line("identifier", &self.identifier)?;
+        let categories = [
+            &self.deb.categories,
+            &self.rpm.categories,
+            &self.appimage.categories,
+        ];
+        for category in categories.iter().flat_map(|c| c.iter()) {
+            check_line("category", category)?;
+        }
+        for (k, v) in &self.appimage.extra_desktop_entries {
+            check_line("desktop entry", k)?;
+            check_line("desktop entry", v)?;
+        }
         if self.binary_data.is_empty() {
             return Err(PackageError::InvalidSpec(
                 "binary_data must not be empty".to_string(),
@@ -1006,7 +1045,8 @@ impl PackageSpec {
         for res in &self.resources {
             if res.rel_path.is_empty()
                 || res.rel_path.starts_with('/')
-                || res.rel_path.contains("..")
+                || res.rel_path.contains(|c: char| c.is_control())
+                || res.rel_path.split('/').any(|part| part == "..")
             {
                 return Err(PackageError::InvalidSpec(
                     format!(
@@ -1022,22 +1062,33 @@ impl PackageSpec {
     /// Computes a canonical output filename for the given `format`.
     pub fn artifact_filename(&self, format: PackageFormat) -> String {
         let base = sanitize_filename(&self.package_name);
+        let version: String = self
+            .version
+            .chars()
+            .map(|c| {
+                if is_version_char(c) && c != ':' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
         match format {
-            PackageFormat::Deb => format!("{}_{}_{}.deb", base, self.version, self.arch.deb_arch()),
+            PackageFormat::Deb => format!("{}_{}_{}.deb", base, version, self.arch.deb_arch()),
             PackageFormat::Rpm => {
-                let rel = self.rpm.release.as_deref().unwrap_or("1");
+                let rel = self.rpm.release.as_deref().unwrap_or("1").replace('/', "-");
                 format!(
                     "{}-{}-{}.{}.rpm",
                     base,
-                    self.version,
+                    version,
                     rel,
                     self.arch.rpm_arch()
                 )
             }
-            PackageFormat::Dmg => format!("{}-{}-{}.dmg", base, self.version, self.arch.as_str()),
-            PackageFormat::Msi => format!("{}-{}-{}.msi", base, self.version, self.arch.as_str()),
+            PackageFormat::Dmg => format!("{}-{}-{}.dmg", base, version, self.arch.as_str()),
+            PackageFormat::Msi => format!("{}-{}-{}.msi", base, version, self.arch.as_str()),
             PackageFormat::AppImage => {
-                format!("{}-{}-{}.AppImage", base, self.version, self.arch.as_str())
+                format!("{}-{}-{}.AppImage", base, version, self.arch.as_str())
             }
         }
     }
@@ -1083,29 +1134,83 @@ fn maybe_mark_executable(path: &Path, format: PackageFormat) {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn maybe_mark_executable(_path: &Path, _format: PackageFormat) {}
 
+/// Scales a picture to a square of `size` pixels. One that is not square keeps its shape, with
+/// transparent borders.
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+fn fit_square(src: &image::Image, size: u32) -> image::Image {
+    let (w, h) = src.dimensions();
+    let long = w.max(h).max(1) as u64;
+    let scaled = |v: u32| ((v as u64 * size as u64 + long / 2) / long).max(1) as u32;
+    let (fw, fh) = (scaled(w), scaled(h));
+    let img = if (w, h) == (fw, fh) {
+        src.clone()
+    } else {
+        src.resize(fw, fh, image::FilterType::CatmullRom)
+    };
+    if fw == fh {
+        return img;
+    }
+    let mut square = image::Image::new(size, size, image::ColorType::Rgba8);
+    square.overlay(&img, ((size - fw) / 2) as i32, ((size - fh) / 2) as i32);
+    square
+}
+
 #[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
 pub(crate) fn resize_png_icon(png_bytes: &[u8], size: u32) -> Result<Vec<u8>> {
     let img = image::Image::from_memory(png_bytes)
         .map_err(|e| PackageError::InvalidBinary(format!("failed to decode PNG icon: {e}")))?;
-    let resized = if img.width() == size && img.height() == size {
-        img
-    } else {
-        img.resize(size, size, image::FilterType::CatmullRom)
-    };
-    resized
+    fit_square(&img, size)
         .encode(image::ImageFormat::Png)
         .map_err(|e| PackageError::Format(format!("failed to encode resized PNG: {e}")))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn file_mode_from_path(path: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    Ok(if mode & 0o100 != 0 { 0o755 } else { 0o644 })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn file_mode_from_path(_path: &Path) -> Result<u32> {
     Ok(0o644)
 }
 
+/// What the versions of all formats together can have.
+fn is_version_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || ".+-~_^:".contains(c)
+}
+
+/// An error for a value with line breaks or other control characters.
+pub(crate) fn check_line(field: &str, value: &str) -> Result<()> {
+    if value.contains(|c: char| c.is_control()) {
+        return Err(PackageError::InvalidSpec(
+            format!("control character in {field} `{}`", value.escape_debug()),
+        ));
+    }
+    Ok(())
+}
+
+/// Splits `1.2.3-beta.1+7` into `1.2.3`, `beta.1` and `+7`. Only a pre-release with a letter
+/// counts: `1.2.3-2` has none.
+#[cfg(any(feature = "deb", feature = "rpm"))]
+pub(crate) fn split_prerelease(version: &str) -> Option<(&str, &str, &str)> {
+    let (core, build) = version.split_at(version.find('+').unwrap_or_else(|| version.len()));
+    let (core, pre) = core.split_once('-')?;
+    if pre.contains(|c: char| c.is_ascii_alphabetic()) {
+        Some((core, pre, build))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn normalize_rel_path(raw: &str) -> String {
     raw.replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<&str>>()
+        .join("/")
 }
 
 pub(crate) fn sanitize_identifier(raw: &str) -> String {
@@ -1325,7 +1430,7 @@ pub(crate) fn render_desktop_entry(
         out.push('\n');
     }
     out.push_str("Exec=");
-    out.push_str(&spec.binary_name);
+    out.push_str(&quote_exec(&spec.binary_name));
     out.push_str("\nIcon=");
     out.push_str(icon_name);
     out.push_str("\nTerminal=");
@@ -1342,6 +1447,19 @@ pub(crate) fn render_desktop_entry(
     out
 }
 
+/// Quotes a program name for `Exec=`. `validate` has refused what needs a backslash.
+#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+fn quote_exec(name: &str) -> String {
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c));
+    if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('%', "%%"))
+    }
+}
+
 #[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("").trim_end_matches('\r')
@@ -1351,8 +1469,16 @@ fn collect_dir_recursive(
     root: &Path,
     dir: &Path,
     dest_prefix: &str,
+    parents: &mut Vec<PathBuf>,
     out: &mut Vec<ResourceFile>,
 ) -> Result<()> {
+    let real = std::fs::canonicalize(dir)?;
+    if parents.contains(&real) {
+        return Err(PackageError::InvalidSpec(
+            format!("`{}` is a link to a directory that it is in", dir.display()),
+        ));
+    }
+    parents.push(real);
     let mut entries: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -1363,7 +1489,7 @@ fn collect_dir_recursive(
     let clean_prefix = normalize_rel_path(dest_prefix);
     for path in entries {
         if path.is_dir() {
-            collect_dir_recursive(root, &path, dest_prefix, out)?;
+            collect_dir_recursive(root, &path, dest_prefix, parents, out)?;
         } else if path.is_file() {
             let rel = path
                 .strip_prefix(root)
@@ -1383,6 +1509,7 @@ fn collect_dir_recursive(
             });
         }
     }
+    let _ = parents.pop();
     Ok(())
 }
 
@@ -1432,5 +1559,74 @@ mod tests {
         assert_eq!(desktop_locale_name("zh-Hant-HK"), "zh_HK");
         assert_eq!(desktop_locale_name("pt-BR"), "pt_BR");
         assert_eq!(desktop_locale_name("en-US"), "en_US");
+    }
+
+    #[test]
+    fn names_and_versions_are_checked() {
+        let spec = |name: &str, version: &str| {
+            PackageSpec::new("app", version, vec![1]).with_binary_name(name)
+        };
+        for name in ["app", "my app", "app-1.2_x+", "%u"] {
+            assert!(spec(name, "1.0").validate().is_ok());
+        }
+        for name in ["../x", "a/b", "a\\b", "a\"b", "$HOME", "`id`", "a\nb", ".."] {
+            assert!(spec(name, "1.0").validate().is_err());
+        }
+        for version in ["1.2.3-beta.1+7", "1:2~rc1", "2024.01.05"] {
+            assert!(spec("app", version).validate().is_ok());
+        }
+        for version in ["1.0\nDepends: x", "1/0", "1 0"] {
+            assert!(spec("app", version).validate().is_err());
+            let filename = spec("app", version).artifact_filename(PackageFormat::Deb);
+            assert!(!filename.contains(|c: char| c == '/' || c == '\n' || c == ' '));
+        }
+        let with = |path: &str| spec("app", "1.0").add_resource(path, Vec::new());
+        assert!(with("a..b/c").validate().is_ok());
+        assert!(with("a/../b").validate().is_err());
+        assert_eq!(with("./a//b/").resources[0].rel_path, "a/b");
+        assert!(spec("app", "1").with_display_name("a\nb").validate().is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn resource_dir_keeps_programs_and_refuses_loops() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("fero_packager_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/tool"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("data"), b"x").unwrap();
+        let mut perms = std::fs::metadata(dir.join("bin/tool"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(dir.join("bin/tool"), perms).unwrap();
+        let spec = PackageSpec::new("app", "1.0", vec![1]);
+        let files = spec.clone().add_resource_dir(&dir, "r").unwrap().resources;
+        assert_eq!((files[0].rel_path.as_str(), files[0].mode), ("r/bin/tool", 0o755));
+        assert_eq!((files[1].rel_path.as_str(), files[1].mode), ("r/data", 0o644));
+        std::os::unix::fs::symlink(&dir, dir.join("bin/loop")).unwrap();
+        assert!(spec.add_resource_dir(&dir, "r").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+    #[test]
+    fn exec_line_is_quoted() {
+        assert_eq!(quote_exec("my-app"), "my-app");
+        assert_eq!(quote_exec("my app"), "\"my app\"");
+        assert_eq!(quote_exec("50%"), "\"50%%\"");
+    }
+
+    #[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+    #[test]
+    fn a_tall_icon_keeps_its_shape() {
+        let img = image::Image::from_rgba_fill(32, 64, image::ColorType::Rgb8, [9, 8, 7, 255]);
+        let png = img.encode(image::ImageFormat::Png).unwrap();
+        let icon = image::Image::from_memory(&resize_png_icon(&png, 16).unwrap()).unwrap();
+        assert_eq!(icon.dimensions(), (16, 16));
+        assert_eq!(icon.get_pixel_rgba(1, 8)[3], 0);
+        assert_eq!(icon.get_pixel_rgba(8, 8), [9, 8, 7, 255]);
     }
 }

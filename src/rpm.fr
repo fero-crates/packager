@@ -12,7 +12,7 @@ use crypto::{
 
 use crate::{
     PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch,
-    spec::sanitize_identifier,
+    spec::{sanitize_identifier, split_prerelease},
 };
 
 const RPM_INT16_TYPE: u32 = 3;
@@ -20,6 +20,16 @@ const RPM_INT32_TYPE: u32 = 4;
 const RPM_STRING_TYPE: u32 = 6;
 const RPM_BIN_TYPE: u32 = 7;
 const RPM_STRING_ARRAY_TYPE: u32 = 8;
+const RPM_I18NSTRING_TYPE: u32 = 9;
+
+// Entries that stand for all others of a header, which marks it as one of format 4.
+const TAG_HEADERSIGNATURES: u32 = 62;
+const TAG_HEADERIMMUTABLE: u32 = 63;
+const TAG_HEADERI18NTABLE: u32 = 100;
+
+const SENSE_LESS: u32 = 2;
+const SENSE_GREATER: u32 = 4;
+const SENSE_EQUAL: u32 = 8;
 
 const SIGTAG_SHA1: u32 = 269;
 const SIGTAG_SHA256: u32 = 273;
@@ -54,14 +64,23 @@ const TAG_FILELINKTOS: u32 = 1036;
 const TAG_FILEFLAGS: u32 = 1037;
 const TAG_FILEUSERNAME: u32 = 1039;
 const TAG_FILEGROUPNAME: u32 = 1040;
+const TAG_SOURCERPM: u32 = 1044;
 const TAG_PROVIDENAME: u32 = 1047;
+const TAG_REQUIREFLAGS: u32 = 1048;
 const TAG_REQUIRENAME: u32 = 1049;
+const TAG_REQUIREVERSION: u32 = 1050;
+const TAG_CONFLICTFLAGS: u32 = 1053;
 const TAG_CONFLICTNAME: u32 = 1054;
+const TAG_CONFLICTVERSION: u32 = 1055;
 const TAG_PREINPROG: u32 = 1085;
 const TAG_POSTINPROG: u32 = 1086;
 const TAG_PREUNPROG: u32 = 1087;
 const TAG_POSTUNPROG: u32 = 1088;
 const TAG_OBSOLETENAME: u32 = 1090;
+const TAG_PROVIDEFLAGS: u32 = 1112;
+const TAG_PROVIDEVERSION: u32 = 1113;
+const TAG_OBSOLETEFLAGS: u32 = 1114;
+const TAG_OBSOLETEVERSION: u32 = 1115;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
@@ -83,6 +102,12 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
 
     let pkg_id = sanitize_identifier(&spec.package_name);
     let release = spec.rpm.release.as_deref().unwrap_or("1");
+    if release.is_empty() || !release.chars().all(is_rpm_version_char) {
+        return Err(PackageError::InvalidSpec(
+            format!("invalid .rpm release `{release}`"),
+        ));
+    }
+    let version = rpm_version(&spec.version)?;
     let group = spec.rpm.group.as_deref().unwrap_or("Applications/System");
     let share_root = format!("/usr/share/{pkg_id}");
 
@@ -164,8 +189,9 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
     }
 
     let cpio_raw = cpio_w.finish();
-    let payload_uncompressed_len = cpio_raw.len() as u32;
     let payload_gz = gzip_compress(&cpio_raw)?;
+    let payload_uncompressed_len = u32::try_from(cpio_raw.len())
+        .map_err(|_| PackageError::Format("the files of an .rpm are over 4 GiB".to_string()))?;
 
     let summary = if spec.description.is_empty() {
         spec.display_name.clone()
@@ -182,22 +208,31 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
         spec.description.clone()
     };
 
-    let mut hdr = RpmHeaderBuilder::new();
+    // What rpmbuild adds to each package: its own name and version
+    let own_version = match spec.rpm.epoch {
+        Some(epoch) => format!("{epoch}:{version}-{release}"),
+        None => format!("{version}-{release}"),
+    };
+    let mut provides = vec![format!("{pkg_id} = {own_version}")];
+    provides.extend(spec.rpm.provides.iter().cloned());
+
+    let mut hdr = RpmHeaderBuilder::new(TAG_HEADERIMMUTABLE);
+    hdr.add_string_array(TAG_HEADERI18NTABLE, &["C".to_string()]);
     hdr.add_string(TAG_NAME, &pkg_id);
-    hdr.add_string(TAG_VERSION, &spec.version);
+    hdr.add_string(TAG_VERSION, &version);
     hdr.add_string(TAG_RELEASE, release);
     if let Some(epoch) = spec.rpm.epoch {
         hdr.add_u32(TAG_EPOCH, epoch);
     }
-    hdr.add_string(TAG_SUMMARY, &summary);
-    hdr.add_string(TAG_DESCRIPTION, &description);
+    hdr.add_i18n_string(TAG_SUMMARY, &summary);
+    hdr.add_i18n_string(TAG_DESCRIPTION, &description);
     hdr.add_u32(TAG_BUILDTIME, 0);
     hdr.add_u32(TAG_SIZE, total_installed_size);
     hdr.add_string(TAG_LICENSE, &spec.license);
     if let Some(ref packager) = spec.rpm.packager {
         hdr.add_string(TAG_PACKAGER, packager);
     }
-    hdr.add_string(TAG_GROUP, group);
+    hdr.add_i18n_string(TAG_GROUP, group);
     if let Some(ref url) = spec.homepage {
         hdr.add_string(TAG_URL, url);
     }
@@ -228,18 +263,27 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
     hdr.add_u32_array(TAG_FILEFLAGS, &file_flags);
     hdr.add_string_array(TAG_FILEUSERNAME, &file_users);
     hdr.add_string_array(TAG_FILEGROUPNAME, &file_groups);
-    if !spec.rpm.provides.is_empty() {
-        hdr.add_string_array(TAG_PROVIDENAME, &spec.rpm.provides);
-    }
-    if !spec.rpm.requires.is_empty() {
-        hdr.add_string_array(TAG_REQUIRENAME, &spec.rpm.requires);
-    }
-    if !spec.rpm.conflicts.is_empty() {
-        hdr.add_string_array(TAG_CONFLICTNAME, &spec.rpm.conflicts);
-    }
-    if !spec.rpm.obsoletes.is_empty() {
-        hdr.add_string_array(TAG_OBSOLETENAME, &spec.rpm.obsoletes);
-    }
+    // Without this entry rpm takes a package for a source package.
+    hdr.add_string(
+        TAG_SOURCERPM,
+        &format!("{pkg_id}-{version}-{release}.src.rpm"),
+    );
+    hdr.add_relations(
+        (TAG_PROVIDENAME, TAG_PROVIDEFLAGS, TAG_PROVIDEVERSION),
+        &provides,
+    )?;
+    hdr.add_relations(
+        (TAG_REQUIRENAME, TAG_REQUIREFLAGS, TAG_REQUIREVERSION),
+        &spec.rpm.requires,
+    )?;
+    hdr.add_relations(
+        (TAG_CONFLICTNAME, TAG_CONFLICTFLAGS, TAG_CONFLICTVERSION),
+        &spec.rpm.conflicts,
+    )?;
+    hdr.add_relations(
+        (TAG_OBSOLETENAME, TAG_OBSOLETEFLAGS, TAG_OBSOLETEVERSION),
+        &spec.rpm.obsoletes,
+    )?;
     hdr.add_u32_array(TAG_DIRINDEXES, &dir_indexes);
     hdr.add_string_array(TAG_BASENAMES, &base_names);
     hdr.add_string_array(TAG_DIRNAMES, &dir_names);
@@ -256,9 +300,10 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
     md5.update(&main_header);
     md5.update(&payload_gz);
     let header_payload_md5 = md5.finalize();
-    let combined_size = (main_header.len() + payload_gz.len()) as u32;
+    let combined_size = u32::try_from(main_header.len() + payload_gz.len())
+        .map_err(|_| PackageError::Format("the .rpm is over 4 GiB".to_string()))?;
 
-    let mut sig = RpmHeaderBuilder::new();
+    let mut sig = RpmHeaderBuilder::new(TAG_HEADERSIGNATURES);
     sig.add_string(SIGTAG_SHA1, &header_sha1);
     sig.add_string(SIGTAG_SHA256, &header_sha256);
     sig.add_u32(SIGTAG_SIZE, combined_size);
@@ -270,7 +315,7 @@ pub fn build_rpm(spec: &PackageSpec) -> Result<PackageArtifact> {
         sig_header.resize(sig_header.len() + (8 - sig_rem), 0);
     }
 
-    let lead = build_rpm_lead(&format!("{pkg_id}-{}-{release}", spec.version), spec.arch);
+    let lead = build_rpm_lead(&format!("{pkg_id}-{version}-{release}"), spec.arch);
 
     let mut out =
         Vec::with_capacity(lead.len() + sig_header.len() + main_header.len() + payload_gz.len());
@@ -306,6 +351,50 @@ fn build_rpm_lead(name_ver_rel: &str, arch: TargetArch) -> [u8; 96] {
     lead
 }
 
+fn is_rpm_version_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._+~^".contains(c)
+}
+
+/// The version as rpm allows it, without `-`. `~` stands before a pre-release, so that
+/// `1.2.3~beta.1` is older than `1.2.3`.
+fn rpm_version(version: &str) -> Result<String> {
+    let out = match split_prerelease(version) {
+        Some((core, pre, build)) => format!("{core}~{pre}{build}"),
+        None => version.to_string(),
+    }
+    .replace('-', ".");
+    if !out.chars().all(is_rpm_version_char) {
+        return Err(PackageError::InvalidSpec(
+            format!("invalid .rpm version `{version}` (the epoch has an option of its own)"),
+        ));
+    }
+    Ok(out)
+}
+
+/// Splits `name >= version` into its parts. A name alone has no flags and an empty version, and
+/// so has a condition in parentheses.
+fn parse_relation(text: &str) -> Result<(String, u32, String)> {
+    let text = text.trim();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() == 1 || text.starts_with('(') {
+        return Ok((text.to_string(), 0, String::new()));
+    }
+    let flags = match words.get(1) {
+        Some(&"<") => SENSE_LESS,
+        Some(&"<=") => SENSE_LESS | SENSE_EQUAL,
+        Some(&"=") => SENSE_EQUAL,
+        Some(&">=") => SENSE_GREATER | SENSE_EQUAL,
+        Some(&">") => SENSE_GREATER,
+        _ => 0,
+    };
+    if words.len() != 3 || flags == 0 {
+        return Err(PackageError::InvalidSpec(
+            format!("invalid .rpm relation `{text}`, expected `name` or `name >= version`"),
+        ));
+    }
+    Ok((words[0].to_string(), flags, words[2].to_string()))
+}
+
 struct RpmTagEntry {
     tag: u32,
     ty: u32,
@@ -315,12 +404,14 @@ struct RpmTagEntry {
 }
 
 struct RpmHeaderBuilder {
+    region_tag: u32,
     entries: Vec<RpmTagEntry>,
 }
 
 impl RpmHeaderBuilder {
-    fn new() -> RpmHeaderBuilder {
+    fn new(region_tag: u32) -> RpmHeaderBuilder {
         RpmHeaderBuilder {
+            region_tag,
             entries: Vec::new(),
         }
     }
@@ -375,6 +466,33 @@ impl RpmHeaderBuilder {
         });
     }
 
+    fn add_i18n_string(&mut self, tag: u32, val: &str) {
+        self.add_string(tag, val);
+        if let Some(entry) = self.entries.last_mut() {
+            entry.ty = RPM_I18NSTRING_TYPE;
+        }
+    }
+
+    /// Adds the names, flags and versions of a list of relations, if there are any.
+    fn add_relations(&mut self, tags: (u32, u32, u32), items: &[String]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::with_capacity(items.len());
+        let mut flags = Vec::with_capacity(items.len());
+        let mut versions = Vec::with_capacity(items.len());
+        for item in items {
+            let (name, flag, version) = parse_relation(item)?;
+            names.push(name);
+            flags.push(flag);
+            versions.push(version);
+        }
+        self.add_string_array(tags.0, &names);
+        self.add_u32_array(tags.1, &flags);
+        self.add_string_array(tags.2, &versions);
+        Ok(())
+    }
+
     fn add_string_array(&mut self, tag: u32, vals: &[String]) {
         let mut data = Vec::new();
         for s in vals {
@@ -421,10 +539,24 @@ impl RpmHeaderBuilder {
             index.extend_from_slice(&entry.count.to_be_bytes());
         }
 
-        let mut out = Vec::with_capacity(16 + index.len() + store.len());
+        // The entry of the region comes first. Its data, behind all other, is an entry again,
+        // with the size of the index as a negative offset.
+        let count = self.entries.len() as u32 + 1;
+        let region = |offset: u32| {
+            let mut out = Vec::with_capacity(16);
+            for v in [self.region_tag, RPM_BIN_TYPE, offset, 16] {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            out
+        };
+        let head = region(store.len() as u32);
+        store.extend_from_slice(&region(0u32.wrapping_sub(count * 16)));
+
+        let mut out = Vec::with_capacity(32 + index.len() + store.len());
         out.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
-        out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
         out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        out.extend_from_slice(&head);
         out.extend_from_slice(&index);
         out.extend_from_slice(&store);
         out
@@ -459,4 +591,84 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_relations() {
+        assert_eq!(rpm_version("1.2.3-beta-1+7").unwrap(), "1.2.3~beta.1+7");
+        assert_eq!(rpm_version("1.2.3-2").unwrap(), "1.2.3.2");
+        assert!(rpm_version("1:2.0").is_err());
+        let parse = |text: &str| parse_relation(text).unwrap();
+        assert_eq!(parse("bash >= 4.0"), ("bash".to_string(), 12, "4.0".to_string()));
+        assert_eq!(parse("/bin/sh"), ("/bin/sh".to_string(), 0, String::new()));
+        assert_eq!(parse("(a or b)"), ("(a or b)".to_string(), 0, String::new()));
+        assert!(parse_relation("bash (>= 4.0)").is_err());
+        assert!(parse_relation("bash >=").is_err());
+        assert!(parse_relation("").is_err());
+    }
+
+    fn be(bytes: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    /// Checks a header as rpm does, and returns its size and the entries with their data.
+    fn check_header(bytes: &[u8], tag: u32) -> (usize, Vec<(u32, u32, Vec<u8>)>) {
+        assert_eq!(&bytes[..4], &[0x8e, 0xad, 0xe8, 1]);
+        let (il, dl) = (be(bytes, 8) as usize, be(bytes, 12) as usize);
+        let data = &bytes[16 + il * 16..16 + il * 16 + dl];
+        let region = be(bytes, 16 + 8) as usize;
+        assert_eq!((be(bytes, 16), be(bytes, 20), be(bytes, 28)), (tag, 7, 16));
+        // The region is the whole header.
+        assert_eq!(region + 16, dl);
+        assert_eq!((be(data, region), be(data, region + 4)), (tag, 7));
+        assert_eq!(be(data, region + 8), 0u32.wrapping_sub(il as u32 * 16));
+        assert_eq!(be(data, region + 12), 16);
+        let entry = |i: usize| 16 + i * 16;
+        let mut out = Vec::new();
+        for i in 1..il {
+            let start = be(bytes, entry(i) + 8) as usize;
+            let end = if i + 1 < il {
+                be(bytes, entry(i + 1) + 8) as usize
+            } else {
+                region
+            };
+            assert!(start < end);
+            assert!(i == 1 || be(bytes, entry(i)) > be(bytes, entry(i - 1)));
+            out.push((
+                be(bytes, entry(i)),
+                be(bytes, entry(i) + 4),
+                data[start..end].to_vec(),
+            ));
+        }
+        (16 + il * 16 + dl, out)
+    }
+
+    #[test]
+    fn headers_have_regions_and_relations() {
+        let rpm = crate::RpmOptions::default()
+            .with_epoch(3)
+            .with_requires(vec!["bash >= 4.0".to_string(), "/bin/sh".to_string()])
+            .with_provides(vec!["virt".to_string()]);
+        let spec = PackageSpec::new("app", "1.0-rc.1", vec![1])
+            .with_arch(TargetArch::X86_64)
+            .with_rpm(rpm);
+        let bytes = build_rpm(&spec).unwrap().bytes;
+        let (len, _) = check_header(&bytes[96..], TAG_HEADERSIGNATURES);
+        let main = 96 + len.div_ceil(8) * 8;
+        let (_, entries) = check_header(&bytes[main..], TAG_HEADERIMMUTABLE);
+        let get = |tag: u32| entries.iter().find(|e| e.0 == tag).unwrap();
+        assert_eq!(get(TAG_VERSION).2, b"1.0~rc.1\0");
+        assert_eq!(get(TAG_SUMMARY).1, RPM_I18NSTRING_TYPE);
+        assert!(get(TAG_REQUIRENAME).2.starts_with(b"bash\0/bin/sh\0"));
+        assert!(get(TAG_REQUIREVERSION).2.starts_with(b"4.0\0\0"));
+        assert_eq!(get(TAG_REQUIREFLAGS).2[..8], [0, 0, 0, 12, 0, 0, 0, 0]);
+        assert!(get(TAG_PROVIDENAME).2.starts_with(b"app\0virt\0"));
+        assert!(get(TAG_PROVIDEVERSION).2.starts_with(b"3:1.0~rc.1-1\0\0"));
+        let bad = crate::RpmOptions::default().with_release("1-2");
+        assert!(build_rpm(&spec.with_rpm(bad)).is_err());
+    }
 }

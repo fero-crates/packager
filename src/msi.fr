@@ -14,13 +14,17 @@ const MSI_CLSID: [u8; 16] = [
     0x84, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];
 
+// Column types as Windows Installer writes them: 0x100 marks every column, 0x400 all that are
+// neither long integers nor binary data, and the low byte is the width.
 const COL_KEY: i16 = 0x2000;
 const COL_NULLABLE: i16 = 0x1000;
-const COL_STRING: i16 = 0x0c00;
+const COL_STRING: i16 = 0x0d00;
 const COL_LOCALIZABLE: i16 = 0x0200;
-const COL_INT16: i16 = 0x0102;
+const COL_INT16: i16 = 0x0502;
 const COL_INT32: i16 = 0x0104;
 const COL_BINARY: i16 = 0x0900;
+// The bits that tell the kinds apart.
+const COL_KIND: i16 = 0x0d00;
 
 /// Builds a Windows Installer (`.msi`) package from `spec`.
 pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
@@ -61,17 +65,19 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     let product_code = spec.msi.product_code.clone().unwrap_or_else(|| {
         deterministic_guid(&format!("product:{}:{}", spec.identifier, spec.version))
     });
-    let package_code = deterministic_guid(
-        &format!(
-        "package:{}:{}:{}",
-        spec.identifier,
-        spec.version,
-        spec.arch.msi_arch()
-    ),
-    );
-
     let manufacturer = spec.msi.manufacturer.as_deref().unwrap_or(&spec.vendor);
-    let msi_version = normalize_msi_version(&spec.version);
+    let msi_version = normalize_msi_version(
+        spec.msi
+            .extra_properties
+            .get("ProductVersion")
+            .unwrap_or(&spec.version),
+    )?;
+    // The sequence number of a file has 16 bits, with a sign.
+    if spec.resources.len() >= i16::MAX as usize {
+        return Err(PackageError::InvalidSpec(
+            "an .msi can have at most 32767 files".to_string(),
+        ));
+    }
     let (localized_name, localized_desc) = resolve_msi_localized_text(spec);
 
     let cab_mode = if spec.msi.compress {
@@ -171,8 +177,8 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         main_file_id.clone(),
         main_comp_id,
         format_msi_short_long(&exe_name, "APP.EXE"),
-        exe_bytes.len() as i32,
-        0x2000,
+        msi_file_size(&exe_name, exe_bytes.len())?,
+        0,
         1,
     ));
     cab_w
@@ -205,7 +211,7 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
             file_id.clone(),
             comp_id,
             format_msi_short_long(fname, &format!("F{}.DAT", idx + 1)),
-            res.data.len() as i32,
+            msi_file_size(&res.rel_path, res.data.len())?,
             0,
             seq_no,
         ));
@@ -238,8 +244,15 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         props.push(("ALLUSERS".to_string(), "1".to_string()));
     }
     for (k, v) in &spec.msi.extra_properties {
-        props.push((k.clone(), v.clone()));
+        match props.iter_mut().find(|p| p.0 == *k) {
+            // The version is in there already.
+            Some(_) if k == "ProductVersion" => {}
+            Some(p) => p.1 = v.clone(),
+            None => props.push((k.clone(), v.clone())),
+        }
     }
+    // A property without a value is one that is not there.
+    props.retain(|p| !p.1.is_empty());
     for (k, v) in props {
         db.add_row("Property", vec![MsiVal::Str(k), MsiVal::Str(v)]);
     }
@@ -559,8 +572,28 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         );
     }
 
-    let mut cfb_w = CfbWriter::new();
-    cfb_w.set_root_clsid(MSI_CLSID);
+    let mut streams = db.streams()?;
+    streams.push((encode_name("data.cab", false), cab_bytes));
+    if let Some(ico) = icon_stream {
+        streams.push((encode_name("Icon.AppIcon.ico", false), ico));
+    }
+
+    // Windows takes two files with the same package code for the same file, so it has to change
+    // with the contents.
+    let mut hash = Sha1::new();
+    for (_, data) in &streams {
+        hash.update(&(data.len() as u64).to_le_bytes());
+        hash.update(data);
+    }
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let package_code = deterministic_guid(
+        &format!(
+            "package:{}:{}:{}:{digest}",
+            spec.identifier,
+            spec.version,
+            spec.arch.msi_arch()
+        ),
+    );
 
     let summary = build_summary_information(
         localized_name,
@@ -568,19 +601,24 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
         localized_desc,
         &format!("{};{}", spec.arch.msi_arch(), spec.msi.language_id),
         &package_code,
+        // Windows on ARM needs version 5 of the installer.
+        if spec.arch == TargetArch::Aarch64 {
+            500
+        } else {
+            200
+        },
     );
+
+    let mut cfb_w = CfbWriter::new();
+    cfb_w.set_root_clsid(MSI_CLSID);
     cfb_w
         .add_stream("\u{0005}SummaryInformation", summary)
         .map_err(|e| PackageError::Format(e.to_string()))?;
-    cfb_w
-        .add_stream("data.cab", cab_bytes)
-        .map_err(|e| PackageError::Format(e.to_string()))?;
-    if let Some(ico) = icon_stream {
+    for (name, data) in streams {
         cfb_w
-            .add_stream_utf16(encode_msi_stream_name("Icon.AppIcon.ico"), ico)
+            .add_stream_utf16(name, data)
             .map_err(|e| PackageError::Format(e.to_string()))?;
     }
-    db.write_to_cfb(&mut cfb_w)?;
 
     let msi_bytes = cfb_w
         .finish()
@@ -593,10 +631,19 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     })
 }
 
-/// Encodes an MSI table or stream name using Windows Installer's 6-bit Base-64 UTF-16 compression.
+/// Encodes the name of an MSI table using Windows Installer's 6-bit Base-64 UTF-16 compression.
+///
+/// The first unit, `0x4840`, marks a table. The names of other streams, such as an embedded
+/// cabinet, are the same without it.
 pub fn encode_msi_stream_name(name: &str) -> Vec<u16> {
+    encode_name(name, true)
+}
+
+fn encode_name(name: &str, is_table: bool) -> Vec<u16> {
     let mut out = Vec::with_capacity(1 + name.len().div_ceil(2));
-    out.push(0x4840);
+    if is_table {
+        out.push(0x4840);
+    }
     let bytes = name.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -688,101 +735,91 @@ impl MsiDb {
         }
     }
 
-    fn write_to_cfb(&self, cfb_w: &mut CfbWriter) -> Result<()> {
+    /// The streams of all tables and of the strings, by their encoded names.
+    fn streams(&self) -> Result<Vec<(Vec<u16>, Vec<u8>)>> {
         let mut pool = StringPool::new();
-
-        let mut tables_col: Vec<u16> = Vec::with_capacity(self.tables.len());
-        let mut cols_table: Vec<u16> = Vec::new();
-        let mut cols_num: Vec<u16> = Vec::new();
-        let mut cols_name: Vec<u16> = Vec::new();
-        let mut cols_type: Vec<u16> = Vec::new();
-
+        let mut table_rows: Vec<Vec<u32>> = Vec::with_capacity(self.tables.len());
+        let mut column_rows: Vec<Vec<u32>> = Vec::new();
         for tbl in &self.tables {
-            let tid = pool.intern(&tbl.name);
-            tables_col.push(tid);
+            table_rows.push(vec![pool.intern(&tbl.name)?]);
             for (ci, (cname, ctype)) in tbl.columns.iter().enumerate() {
-                cols_table.push(pool.intern(&tbl.name));
-                cols_num.push(((ci + 1) as u16) ^ 0x8000);
-                cols_name.push(pool.intern(cname));
-                cols_type.push((*ctype as u16) ^ 0x8000);
+                column_rows.push(
+                    vec![
+                    pool.intern(&tbl.name)?,
+                    (ci as u32 + 1) ^ 0x8000,
+                    pool.intern(cname)?,
+                    (*ctype as u16 as u32) ^ 0x8000,
+                ],
+                );
             }
         }
-
-        let mut tables_stream = Vec::with_capacity(tables_col.len() * 2);
-        for &v in &tables_col {
-            tables_stream.extend_from_slice(&v.to_le_bytes());
-        }
-        cfb_w
-            .add_stream_utf16(encode_msi_stream_name("_Tables"), tables_stream)
-            .map_err(|e| PackageError::Format(e.to_string()))?;
-
-        let mut cols_stream = Vec::with_capacity(cols_table.len() * 8);
-        for &v in &cols_table {
-            cols_stream.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &cols_num {
-            cols_stream.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &cols_name {
-            cols_stream.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &cols_type {
-            cols_stream.extend_from_slice(&v.to_le_bytes());
-        }
-        cfb_w
-            .add_stream_utf16(encode_msi_stream_name("_Columns"), cols_stream)
-            .map_err(|e| PackageError::Format(e.to_string()))?;
-
-        let null_val = MsiVal::Null;
+        let mut out = vec![
+            (encode_name("_Tables", true), encode_rows(table_rows, &[true], &[false])),
+            (
+                encode_name("_Columns", true),
+                encode_rows(column_rows, &[true, true, false, false], &[false; 4]),
+            ),
+        ];
         for tbl in &self.tables {
-            let mut stream = Vec::new();
-            for (ci, &(_, ctype)) in tbl.columns.iter().enumerate() {
-                let is_i32 = (ctype & 0x0f00) == 0x0100 && (ctype & 0x00ff) == 4;
-                let is_i16 = (ctype & 0x0f00) == 0x0100 && (ctype & 0x00ff) == 2;
-                let is_bin = (ctype & 0x0f00) == COL_BINARY;
-                for row in &tbl.rows {
-                    let val = row.get(ci).unwrap_or(&null_val);
-                    if is_i32 {
-                        let enc: u32 = match *val {
-                            MsiVal::Int32(n) => (n as u32) ^ 0x8000_0000,
-                            _ => 0,
-                        };
-                        stream.extend_from_slice(&enc.to_le_bytes());
-                    } else if is_i16 {
-                        let enc: u16 = match *val {
-                            MsiVal::Int16(n) => (n as u16) ^ 0x8000,
-                            _ => 0,
-                        };
-                        stream.extend_from_slice(&enc.to_le_bytes());
-                    } else if is_bin {
-                        let enc: u16 = match val {
-                            MsiVal::Null => 0,
-                            _ => 1,
-                        };
-                        stream.extend_from_slice(&enc.to_le_bytes());
-                    } else {
-                        let sid: u16 = match val {
-                            MsiVal::Str(s) if !s.is_empty() => pool.intern(s),
-                            _ => 0,
-                        };
-                        stream.extend_from_slice(&sid.to_le_bytes());
-                    }
+            let mut rows: Vec<Vec<u32>> = Vec::with_capacity(tbl.rows.len());
+            for row in &tbl.rows {
+                let mut cells = Vec::with_capacity(row.len());
+                for (val, (_, ctype)) in row.iter().zip(&tbl.columns) {
+                    let binary = *ctype & COL_KIND == COL_BINARY;
+                    cells.push(match val {
+                        MsiVal::Null => 0,
+                        // The data itself is in a stream of its own.
+                        MsiVal::Str(_) if binary => 1,
+                        MsiVal::Str(s) if s.is_empty() => 0,
+                        MsiVal::Str(s) => pool.intern(s)?,
+                        MsiVal::Int16(n) => (*n as u16 ^ 0x8000) as u32,
+                        MsiVal::Int32(n) => *n as u32 ^ 0x8000_0000,
+                    });
                 }
+                rows.push(cells);
             }
-            cfb_w
-                .add_stream_utf16(encode_msi_stream_name(&tbl.name), stream)
-                .map_err(|e| PackageError::Format(e.to_string()))?;
+            let keys: Vec<bool> = tbl.columns.iter().map(|c| c.1 & COL_KEY != 0).collect();
+            let wide: Vec<bool> = tbl
+                .columns
+                .iter()
+                .map(|c| c.1 & COL_KIND == COL_INT32 & COL_KIND)
+                .collect();
+            out.push((
+                encode_name(&tbl.name, true),
+                encode_rows(rows, &keys, &wide),
+            ));
         }
-
         let (sp_bytes, sd_bytes) = pool.finish();
-        cfb_w
-            .add_stream_utf16(encode_msi_stream_name("_StringPool"), sp_bytes)
-            .map_err(|e| PackageError::Format(e.to_string()))?;
-        cfb_w
-            .add_stream_utf16(encode_msi_stream_name("_StringData"), sd_bytes)
-            .map_err(|e| PackageError::Format(e.to_string()))?;
-        Ok(())
+        out.push((encode_name("_StringPool", true), sp_bytes));
+        out.push((encode_name("_StringData", true), sd_bytes));
+        Ok(out)
     }
+}
+
+/// Writes rows column by column, sorted by their keys as Windows Installer does. Cells have two
+/// bytes, or four in a wide column.
+fn encode_rows(mut rows: Vec<Vec<u32>>, keys: &[bool], wide: &[bool]) -> Vec<u8> {
+    rows.sort_by(|a, b| {
+        for (i, key) in keys.iter().enumerate() {
+            if *key && a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    let mut out = Vec::new();
+    for (i, wide) in wide.iter().enumerate() {
+        for row in &rows {
+            let cell = row[i].to_le_bytes();
+            out.extend_from_slice(if *wide { &cell[..] } else { &cell[..2] });
+        }
+    }
+    out
+}
+
+/// The size of a file for the `File` table, which has 31 bits for it.
+fn msi_file_size(name: &str, len: usize) -> Result<i32> {
+    i32::try_from(len).map_err(|_| PackageError::InvalidSpec(format!("`{name}` is over 2 GiB")))
 }
 
 struct StringPool {
@@ -798,16 +835,22 @@ impl StringPool {
         }
     }
 
-    fn intern(&mut self, s: &str) -> u16 {
+    fn intern(&mut self, s: &str) -> Result<u32> {
         if let Some(&id) = self.index.get(s) {
             let entry = &mut self.entries[(id - 1) as usize];
             entry.1 = entry.1.saturating_add(1);
-            return id;
+            return Ok(id as u32);
+        }
+        // Lengths and numbers of strings have 16 bits in this kind of database.
+        if s.len() > u16::MAX as usize || self.entries.len() >= u16::MAX as usize {
+            return Err(PackageError::InvalidSpec(
+                "a text of over 64 KiB, or too many files, for an .msi".to_string(),
+            ));
         }
         let id = (self.entries.len() + 1) as u16;
         self.entries.push((s.to_string(), 1));
         self.index.insert(s.to_string(), id);
-        id
+        Ok(id as u32)
     }
 
     fn finish(self) -> (Vec<u8>, Vec<u8>) {
@@ -831,6 +874,7 @@ fn build_summary_information(
     comments: &str,
     template: &str,
     package_code: &str,
+    installer_version: i32,
 ) -> Vec<u8> {
     const FMTID_SUMMARY: [u8; 16] = [
         0xe0, 0x85, 0x9f, 0xf2, 0xf9, 0x4f, 0x68, 0x10, 0xab, 0x91, 0x08, 0x00, 0x2b, 0x27, 0xb3,
@@ -856,7 +900,7 @@ fn build_summary_information(
         (6, PropVal::LpStr(comments)),
         (7, PropVal::LpStr(template)),
         (9, PropVal::LpStr(package_code)),
-        (14, PropVal::I4(200)),
+        (14, PropVal::I4(installer_version)),
         (15, PropVal::I4(2)),
         (18, PropVal::LpStr("Fero Packager")),
         (19, PropVal::I4(2)),
@@ -914,26 +958,31 @@ fn build_summary_information(
 }
 
 fn format_msi_short_long(long_name: &str, short_fallback: &str) -> String {
-    let clean_long = long_name.replace('|', "_");
+    let clean_long = long_name.replace(|c: char| c.is_control() || "\\/:*?\"<>|".contains(c), "_");
     format!("{short_fallback}|{clean_long}")
 }
 
-fn normalize_msi_version(raw: &str) -> String {
-    let core = raw.split('-').next().unwrap_or(raw);
-    let mut parts: Vec<u32> = core
-        .split('.')
-        .take(3)
-        .filter_map(|p| p.parse::<u32>().ok())
-        .collect();
-    while parts.len() < 3 {
-        parts.push(0);
+/// The first three numbers of a version, which is what Windows Installer compares. Those that it
+/// has no room for are an error: cut, a later version would not be newer.
+fn normalize_msi_version(raw: &str) -> Result<String> {
+    let bad = || {
+        PackageError::InvalidSpec(
+            format!("version `{raw}` is not one for an .msi, which has three numbers up to 255.255.65535; the msi property ProductVersion can give another one"),
+        )
+    };
+    let core = raw.strip_prefix('v').unwrap_or(raw);
+    let core = core.split(['-', '+', '~']).next().unwrap_or(core);
+    let mut parts = [0u32; 3];
+    for (i, text) in core.split('.').enumerate() {
+        let number: u32 = text.parse().map_err(|_| bad())?;
+        if let Some(part) = parts.get_mut(i) {
+            *part = number;
+        }
     }
-    format!(
-        "{}.{}.{}",
-        parts[0].min(255),
-        parts[1].min(255),
-        parts[2].min(65535)
-    )
+    if parts[0] > 255 || parts[1] > 255 || parts[2] > 65535 {
+        return Err(bad());
+    }
+    Ok(format!("{}.{}.{}", parts[0], parts[1], parts[2]))
 }
 
 fn lcid_locale_candidates(lcid: u16) -> &'static [&'static str] {
@@ -988,4 +1037,128 @@ fn resolve_msi_localized_text(spec: &PackageSpec) -> (&str, &str) {
         }
     }
     (&spec.display_name, &spec.description)
+}
+
+#[cfg(test)]
+mod tests {
+    use cfb::CfbArchive;
+
+    use super::*;
+
+    #[test]
+    fn versions() {
+        let version = |raw: &str| normalize_msi_version(raw).ok();
+        for (raw, want) in [
+            ("1.2.3", "1.2.3"),
+            ("v1.2.3", "1.2.3"),
+            ("1.2.3+5", "1.2.3"),
+            ("1.2.3-beta.1", "1.2.3"),
+            ("1.2", "1.2.0"),
+            ("1.2.3.4", "1.2.3"),
+        ] {
+            assert_eq!(version(raw).as_deref(), Some(want));
+        }
+        for raw in ["2024.1.0", "1.x.3", "1.2.70000", "", "1..2"] {
+            assert_eq!(version(raw), None);
+        }
+    }
+
+    fn spec() -> PackageSpec {
+        let img = image::Image::from_rgba_fill(16, 16, image::ColorType::Rgba8, [1, 2, 3, 255]);
+        PackageSpec::new("my-app", "1.2.3", b"MZ".to_vec())
+            .with_arch(TargetArch::X86_64)
+            .with_display_name("AC/DC Player")
+            .with_gui(true)
+            .with_icon_png(img.encode(image::ImageFormat::Png).unwrap())
+            .add_resource("z.txt", b"z".to_vec())
+            .add_resource("a/b.txt", b"b".to_vec())
+    }
+
+    fn stream(archive: &CfbArchive, name: &str, is_table: bool) -> Vec<u8> {
+        let name = String::from_utf16(&encode_name(name, is_table)).unwrap();
+        archive.stream(&name).unwrap().to_vec()
+    }
+
+    fn u16s(bytes: &[u8]) -> Vec<u16> {
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    /// The strings of the database, by their numbers.
+    fn strings(archive: &CfbArchive) -> Vec<String> {
+        let data = stream(archive, "_StringData", true);
+        let mut out = vec![String::new()];
+        let mut pos = 0;
+        for entry in u16s(&stream(archive, "_StringPool", true))
+            .chunks_exact(2)
+            .skip(1)
+        {
+            let end = pos + entry[0] as usize;
+            out.push(String::from_utf8_lossy(&data[pos..end]).into_owned());
+            pos = end;
+        }
+        out
+    }
+
+    #[test]
+    fn files_are_found_in_the_cabinet() {
+        let bytes = build_msi(&spec()).unwrap().bytes;
+        let archive = CfbArchive::parse(&bytes).unwrap();
+        // Streams that are no tables have no mark in front.
+        assert_eq!(&stream(&archive, "data.cab", false)[..4], b"MSCF");
+        assert_eq!(stream(&archive, "Icon.AppIcon.ico", false)[..4], [0, 0, 1, 0]);
+
+        // File: three names, a size of four bytes, version, language, attributes, sequence
+        let text = strings(&archive);
+        let file = stream(&archive, "File", true);
+        assert_eq!(file.len(), 3 * 18);
+        let column = |from: usize| u16s(&file[from * 3..from * 3 + 6]);
+        let ids = column(0);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        let names: Vec<&str> = ids.iter().map(|id| text[*id as usize].as_str()).collect();
+        assert_eq!(names, ["MainExe", "ResFile_1", "ResFile_2"]);
+        assert_eq!(column(14), [0x8000; 3]);
+        assert_eq!(column(16), [0x8001, 0x8002, 0x8003]);
+
+        // The types of the columns of this table
+        let columns = u16s(&stream(&archive, "_Columns", true));
+        let n = columns.len() / 4;
+        let types: Vec<u16> = (0..n)
+            .filter(|i| text[columns[*i] as usize] == "File")
+            .map(|i| columns[3 * n + i] ^ 0x8000)
+            .collect();
+        assert_eq!(
+            types,
+            [0x2d48, 0x0d48, 0x0fff, 0x0104, 0x1d48, 0x1d14, 0x1502, 0x0502]
+        );
+        assert!(text.iter().any(|t| t == "APPDIR|AC_DC Player"));
+    }
+
+    #[test]
+    fn package_code_and_version() {
+        let code = |spec: &PackageSpec| {
+            let bytes = build_msi(spec).unwrap().bytes;
+            let archive = CfbArchive::parse(&bytes).unwrap();
+            let summary = archive
+                .stream("\u{0005}SummaryInformation")
+                .unwrap()
+                .to_vec();
+            let text = String::from_utf8_lossy(&summary).into_owned();
+            let start = text.find('{').unwrap();
+            text[start..start + 38].to_string()
+        };
+        assert_eq!(code(&spec()), code(&spec()));
+        assert_ne!(code(&spec()), code(&spec().add_resource("c", b"c".to_vec())));
+
+        let mut calendar = spec();
+        calendar.version = "2024.5.0".to_string();
+        assert!(build_msi(&calendar).is_err());
+        calendar.msi = crate::MsiOptions::default().with_property("ProductVersion", "24.5.0");
+        let archive = CfbArchive::parse(&build_msi(&calendar).unwrap().bytes).unwrap();
+        let text = strings(&archive);
+        assert!(text.iter().any(|t| t == "24.5.0"));
+        assert_eq!(text.iter().filter(|t| *t == "ProductVersion").count(), 1);
+    }
 }

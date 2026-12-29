@@ -39,7 +39,8 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
     let mut hfs = HfsPlusBuilder::new(vol_name);
 
     if spec.gui {
-        let app_root = format!("{}.app", spec.display_name);
+        // The Finder shows a `:` in a file name as `/`, which no name can have.
+        let app_root = format!("{}.app", spec.display_name.replace('/', ":"));
         let contents = format!("{app_root}/Contents");
         let has_icon = spec.icon_png.is_some();
 
@@ -92,6 +93,13 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
             }
         }
         bundle_resources.sort_by(|a, b| a.0.cmp(&b.0));
+        // The last one of a path counts, as in the volume.
+        let paths: Vec<String> = bundle_resources.iter().map(|r| r.0.clone()).collect();
+        let mut index = 0;
+        bundle_resources.retain(|r| {
+            index += 1;
+            paths.get(index) != Some(&r.0)
+        });
 
         let sign_macho = spec.dmg.adhoc_sign && MachoSigner::is_macho(&spec.binary_data);
         let (binary_bytes, code_resources_opt) = if sign_macho {

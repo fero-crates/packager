@@ -179,7 +179,11 @@ fn test_build_msi() {
 
     let archive = cfb::CfbArchive::parse(&art.bytes).unwrap();
     assert!(archive.contains("\u{0005}SummaryInformation"));
-    let cab_stream = archive.stream("data.cab").unwrap();
+    // The name of a table without the unit that marks it as one
+    let cab_name = packager::msi::encode_msi_stream_name("data.cab");
+    let cab_stream = archive
+        .stream(&String::from_utf16(&cab_name[1..]).unwrap())
+        .unwrap();
     assert_eq!(&cab_stream[0..4], b"MSCF");
 
     let g1 = packager::msi::deterministic_guid("upgrade:com.example.demo-app");

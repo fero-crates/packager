@@ -9,7 +9,7 @@ use tar::TarWriter;
 
 use crate::{
     PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch,
-    spec::sanitize_identifier,
+    spec::{check_line, sanitize_identifier, split_prerelease},
 };
 
 /// Builds a Debian `.deb` binary package from `spec`.
@@ -107,11 +107,30 @@ pub fn build_deb(spec: &PackageSpec) -> Result<PackageArtifact> {
             .to_string()
     };
 
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("section", section),
+        ("priority", priority),
+        ("maintainer", maintainer.as_str()),
+        ("homepage", spec.homepage.as_deref().unwrap_or("")),
+    ];
+    for list in [
+        &spec.deb.depends,
+        &spec.deb.recommends,
+        &spec.deb.conflicts,
+        &spec.deb.replaces,
+        &spec.deb.provides,
+    ] {
+        fields.extend(list.iter().map(|item| ("package relation", item.as_str())));
+    }
+    for (field, value) in fields {
+        check_line(field, value)?;
+    }
+
     let mut control = String::new();
     control.push_str("Package: ");
     control.push_str(&pkg_id);
     control.push_str("\nVersion: ");
-    control.push_str(&spec.version);
+    control.push_str(&deb_version(&spec.version)?);
     control.push_str("\nSection: ");
     control.push_str(section);
     control.push_str("\nPriority: ");
@@ -208,6 +227,19 @@ fn render_desktop_entry(spec: &PackageSpec, icon_name: &str, categories: &[Strin
     )
 }
 
+/// The version with `~` before a pre-release, so that `1.2.3~beta.1` is older than `1.2.3`.
+fn deb_version(version: &str) -> Result<String> {
+    if version.contains(['_', '^']) {
+        return Err(PackageError::InvalidSpec(
+            format!("a .deb version cannot have `_` or `^`: `{version}`"),
+        ));
+    }
+    Ok(match split_prerelease(version) {
+        Some((core, pre, build)) => format!("{core}~{pre}{build}"),
+        None => version.to_string(),
+    })
+}
+
 fn sanitize_deb_name(raw: &str) -> String {
     let s = sanitize_identifier(raw).replace('_', "-");
     if s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
@@ -231,4 +263,24 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_fields() {
+        assert_eq!(deb_version("1.2.3").unwrap(), "1.2.3");
+        assert_eq!(deb_version("1.2.3-beta.1+7").unwrap(), "1.2.3~beta.1+7");
+        // A Debian revision, and a hyphen in the build part
+        assert_eq!(deb_version("1.2.3-2").unwrap(), "1.2.3-2");
+        assert_eq!(deb_version("1.2.3+a-b").unwrap(), "1.2.3+a-b");
+        assert!(deb_version("1_2").is_err());
+        let spec = PackageSpec::new("app", "1.0", vec![1]).with_arch(TargetArch::X86_64);
+        assert!(build_deb(&spec).is_ok());
+        assert!(build_deb(&spec.clone().with_homepage("x\nDepends: y")).is_err());
+        let deb = crate::DebOptions::default().add_depend("a\nb");
+        assert!(build_deb(&spec.with_deb(deb)).is_err());
+    }
 }
