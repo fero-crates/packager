@@ -197,7 +197,6 @@ fn test_disabled_format_returns_error() {
 }
 
 #[cfg(all(target_os = "macos", feature = "dmg"))]
-#[cfg(target_os = "macos")]
 fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
     let prog = program.to_string();
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -210,6 +209,7 @@ fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
     })
 }
 
+#[cfg(all(target_os = "macos", feature = "dmg"))]
 #[test]
 fn test_macos_real_hdiutil_and_codesign() {
     let tmp_dir = std::env::temp_dir().join("fero_packager_macos_verify");
@@ -313,6 +313,7 @@ fn test_macos_real_hdiutil_and_codesign() {
     );
 }
 
+#[cfg(feature = "dmg")]
 #[test]
 fn dmg_universal_and_non_dmg_rejection() {
     let mut x64 = vec![0u8; 8192];
@@ -354,7 +355,7 @@ fn dmg_universal_and_non_dmg_rejection() {
     assert!(Packager::build(&spec, PackageFormat::AppImage).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "dmg"))]
 #[test]
 fn macos_universal_dmg_passes_native_codesign_verify() {
     let self_exe = std::env::current_exe().unwrap();
