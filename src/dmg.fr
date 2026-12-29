@@ -30,7 +30,19 @@ pub fn build_universal_binary(slices: &[&[u8]]) -> Result<Vec<u8>> {
 /// enabled for a 64-bit or Universal2 Fat Mach-O binary).
 pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
+    let raw_hfs = build_volume(spec)?;
+    let dmg_bytes =
+        UdifImage::encode_dmg(&raw_hfs).map_err(|e| PackageError::Format(e.to_string()))?;
 
+    Ok(PackageArtifact {
+        format: PackageFormat::Dmg,
+        filename: spec.artifact_filename(PackageFormat::Dmg),
+        bytes: dmg_bytes,
+    })
+}
+
+/// Builds the HFS+ volume inside the image.
+fn build_volume(spec: &PackageSpec) -> Result<Vec<u8>> {
     let vol_name = spec
         .dmg
         .volume_name
@@ -91,6 +103,10 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
                     bundle_resources.push((rel, 0o644, strings_data));
                 }
             }
+        }
+        // The signature lists the files by the names that the volume has for them.
+        for res in &mut bundle_resources {
+            res.0 = hfsplus::listed_path(&res.0);
         }
         bundle_resources.sort_by(|a, b| a.0.cmp(&b.0));
         // The last one of a path counts, as in the volume.
@@ -166,17 +182,8 @@ pub fn build_dmg(spec: &PackageSpec) -> Result<PackageArtifact> {
         }
     }
 
-    let raw_hfs = hfs
-        .finish()
-        .map_err(|e| PackageError::Format(e.to_string()))?;
-    let dmg_bytes =
-        UdifImage::encode_dmg(&raw_hfs).map_err(|e| PackageError::Format(e.to_string()))?;
-
-    Ok(PackageArtifact {
-        format: PackageFormat::Dmg,
-        filename: spec.artifact_filename(PackageFormat::Dmg),
-        bytes: dmg_bytes,
-    })
+    hfs.finish()
+        .map_err(|e| PackageError::Format(e.to_string()))
 }
 
 /// Renders a standard macOS `Contents/Info.plist` for `spec`.
@@ -416,4 +423,52 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_lists_the_names_of_the_volume() {
+        // Just enough of a Mach-O file to be signed
+        let mut bin = vec![0u8; 8192];
+        for (at, value) in [
+            (0, 0xfeed_facfu32),
+            (4, 0x0100_000c),
+            (12, 2),
+            (16, 2),
+            (20, 144),
+            (32, 0x19),
+            (36, 72),
+            (64, 4096),
+            (80, 4096),
+            (104, 0x19),
+            (108, 72),
+            (136, 4096),
+            (144, 4096),
+            (152, 4096),
+        ] {
+            bin[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bin[40..46].copy_from_slice(b"__TEXT");
+        bin[112..122].copy_from_slice(b"__LINKEDIT");
+        let spec = PackageSpec::new("app", "1.0", bin)
+            .with_display_name("AC/DC")
+            .with_gui(true)
+            .add_resource("Caf\u{e9}", b"old".to_vec())
+            .add_resource("Caf\u{e9}", b"new".to_vec());
+        let volume = build_volume(&spec).unwrap();
+        let text = String::from_utf8_lossy(&volume).into_owned();
+        // Once in each of the two lists
+        let key = "<key>Resources/Cafe\u{301}</key>";
+        assert_eq!(text.matches(key).count(), 2);
+        assert!(!text.contains("Caf\u{e9}"));
+        // On the volume the name has a slash, which the system shows as a colon.
+        let utf16: Vec<u8> = "AC/DC.app"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert!(volume.windows(utf16.len()).any(|w| w == utf16));
+    }
 }
