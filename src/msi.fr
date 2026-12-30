@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use cab::{CabCompression, CabWriter};
 use cfb::CfbWriter;
 use crypto::sha1::{Digest, Sha1};
-use ico::IcoImage;
+use ico::{IcoEntry, IcoImage};
 use pe_res::PeImage;
 
 use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch};
@@ -36,12 +36,24 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     }
 
     let mut exe_bytes = spec.binary_data.clone();
-    let ico_bytes = match spec.icon_png {
-        Some(ref png) => Some(
-            IcoImage::from_png(png)
-                .and_then(|img| img.encode())
-                .map_err(|e| PackageError::Format(e.to_string()))?,
-        ),
+    let ico_bytes = match crate::spec::IconSet::from_spec(spec)? {
+        Some(ref icon_set) => {
+            let sizes: [u32; 4] = [16, 32, 48, 256];
+            let mut entries: Vec<IcoEntry> = Vec::with_capacity(sizes.len());
+            for &sz in &sizes {
+                entries.push(IcoEntry {
+                    width: sz,
+                    height: sz,
+                    bit_count: 32,
+                    data: icon_set.render_png(sz)?,
+                });
+            }
+            Some(
+                IcoImage::from_entries(entries)
+                    .and_then(|img| img.encode())
+                    .map_err(|e| PackageError::Format(e.to_string()))?,
+            )
+        }
         None => None,
     };
     if PeImage::is_pe(&exe_bytes) {
@@ -1160,5 +1172,44 @@ mod tests {
         let text = strings(&archive);
         assert!(text.iter().any(|t| t == "24.5.0"));
         assert_eq!(text.iter().filter(|t| *t == "ProductVersion").count(), 1);
+    }
+
+    #[test]
+    fn multi_size_icons_populate_exact_ico_frames() {
+        let png16 =
+            image::Image::from_rgba_fill(16, 16, image::ColorType::Rgba8, [230, 30, 30, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let png32 =
+            image::Image::from_rgba_fill(32, 32, image::ColorType::Rgba8, [30, 210, 50, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let png128 =
+            image::Image::from_rgba_fill(128, 128, image::ColorType::Rgba8, [40, 90, 240, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+
+        let multi_spec = PackageSpec::new("app", "1.0.0", vec![1])
+            .with_display_name("Multi Icon")
+            .with_gui(true)
+            .with_icon_pngs(vec![png16.clone(), png32.clone(), png128]);
+        let bytes = build_msi(&multi_spec).unwrap().bytes;
+        let archive = CfbArchive::parse(&bytes).unwrap();
+        let ico_bytes = stream(&archive, "Icon.AppIcon.ico", false);
+        let parsed = IcoImage::parse(&ico_bytes).unwrap();
+        let entries = parsed.entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].width, 16);
+        assert_eq!(entries[0].data, png16);
+        assert_eq!(entries[1].width, 32);
+        assert_eq!(entries[1].data, png32);
+        assert_eq!(entries[2].width, 48);
+        let img48 = image::Image::from_memory(&entries[2].data).unwrap();
+        assert_eq!(img48.dimensions(), (48, 48));
+        assert_eq!(img48.get_pixel_rgba(24, 24), [40, 90, 240, 255]);
+        assert_eq!(entries[3].width, 256);
+        let img256 = image::Image::from_memory(&entries[3].data).unwrap();
+        assert_eq!(img256.dimensions(), (256, 256));
+        assert_eq!(img256.get_pixel_rgba(128, 128), [40, 90, 240, 255]);
     }
 }

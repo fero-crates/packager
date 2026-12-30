@@ -611,3 +611,46 @@ fn macos_localized_dmg_passes_native_codesign_verify() {
         String::from_utf8_lossy(&cs_mounted.stderr)
     );
 }
+
+#[cfg(feature = "deb")]
+#[test]
+fn multi_size_icons_install_exact_hicolor_variants_in_deb() {
+    use std::io::Read;
+
+    let png16 = image::Image::from_rgba_fill(16, 16, image::ColorType::Rgba8, [230, 30, 30, 255])
+        .encode(image::ImageFormat::Png)
+        .unwrap();
+    let png32 = image::Image::from_rgba_fill(32, 32, image::ColorType::Rgba8, [30, 210, 50, 255])
+        .encode(image::ImageFormat::Png)
+        .unwrap();
+    let png512 =
+        image::Image::from_rgba_fill(512, 512, image::ColorType::Rgba8, [40, 90, 240, 255])
+            .encode(image::ImageFormat::Png)
+            .unwrap();
+
+    let spec = PackageSpec::new("icon-demo", "1.0.0", b"#!/bin/sh\n".to_vec())
+        .with_display_name("Icon Demo")
+        .with_gui(true)
+        .with_icon_pngs(vec![png16.clone(), png32.clone(), png512.clone()]);
+
+    let art = Packager::build(&spec, PackageFormat::Deb).unwrap();
+    let archive = ar::ArArchive::parse(&art.bytes).unwrap();
+    let data_gz = archive
+        .entries()
+        .iter()
+        .find(|e| e.name == "data.tar.gz")
+        .unwrap();
+    let mut data_tar = Vec::new();
+    compress::read::GzDecoder::new(data_gz.data.as_slice())
+        .read_to_end(&mut data_tar)
+        .unwrap();
+    let tar_text = String::from_utf8_lossy(&data_tar);
+
+    assert!(tar_text.contains("usr/share/icons/hicolor/16x16/apps/icon-demo.png"));
+    assert!(tar_text.contains("usr/share/icons/hicolor/32x32/apps/icon-demo.png"));
+    assert!(tar_text.contains("usr/share/icons/hicolor/256x256/apps/icon-demo.png"));
+    assert!(tar_text.contains("usr/share/icons/hicolor/512x512/apps/icon-demo.png"));
+    assert!(data_tar.windows(png16.len()).any(|w| w == png16.as_slice()));
+    assert!(data_tar.windows(png32.len()).any(|w| w == png32.as_slice()));
+    assert!(data_tar.windows(png512.len()).any(|w| w == png512.as_slice()));
+}

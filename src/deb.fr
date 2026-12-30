@@ -33,13 +33,15 @@ pub fn build_deb(spec: &PackageSpec) -> Result<PackageArtifact> {
         files.push((dest, res.mode, res.data.clone()));
     }
 
-    if let Some(ref icon_png) = spec.icon_png {
-        let png256 = crate::spec::resize_png_icon(icon_png, 256)?;
-        files.push((
-            format!("usr/share/icons/hicolor/256x256/apps/{pkg_id}.png"),
-            0o644,
-            png256,
-        ));
+    if let Some(ref icon_set) = crate::spec::IconSet::from_spec(spec)? {
+        for sz in icon_set.hicolor_sizes() {
+            let png = icon_set.render_png(sz)?;
+            files.push((
+                format!("usr/share/icons/hicolor/{sz}x{sz}/apps/{pkg_id}.png"),
+                0o644,
+                png,
+            ));
+        }
     }
 
     if spec.gui {

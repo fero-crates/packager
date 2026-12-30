@@ -756,8 +756,14 @@ pub struct PackageSpec {
     pub binary_name: String,
     /// Compiled executable bytes.
     pub binary_data: Vec<u8>,
-    /// Optional source PNG icon bytes (converted automatically per platform).
+    /// Optional primary source PNG icon bytes (converted automatically per platform).
     pub icon_png: Option<Vec<u8>>,
+    /// Additional source PNG icons at specific pixel sizes (e.g. `16×16`, `32×32`, `1024×1024`).
+    ///
+    /// When generating each platform icon size, an exact `N×N` PNG match is embedded verbatim
+    /// without resampling; missing sizes are downscaled from the smallest provided icon larger
+    /// than the target (or scaled from the largest icon if all inputs are smaller).
+    pub icon_pngs: Vec<Vec<u8>>,
     /// Bundled resource files.
     pub resources: Vec<ResourceFile>,
     /// macOS DMG options.
@@ -806,6 +812,7 @@ impl PackageSpec {
             arch: TargetArch::host(),
             binary_data,
             icon_png: None,
+            icon_pngs: Vec::new(),
             resources: Vec::new(),
             dmg: DmgOptions::standard(),
             msi: MsiOptions::default(),
@@ -900,10 +907,38 @@ impl PackageSpec {
         self
     }
 
-    /// Sets the source PNG icon bytes.
+    /// Sets the primary source PNG icon bytes.
     pub fn with_icon_png(mut self, png_bytes: Vec<u8>) -> PackageSpec {
         self.icon_png = Some(png_bytes);
         self
+    }
+
+    /// Replaces the list of multi-resolution source PNG icons.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use packager::PackageSpec;
+    ///
+    /// let spec = PackageSpec::new("my-app", "0.1.0", b"binary".to_vec())
+    ///     .with_icon_pngs(vec![b"png16".to_vec(), b"png1024".to_vec()]);
+    /// assert!(spec.has_icon());
+    /// assert_eq!(spec.icon_pngs.len(), 2);
+    /// ```
+    pub fn with_icon_pngs(mut self, pngs: Vec<Vec<u8>>) -> PackageSpec {
+        self.icon_pngs = pngs;
+        self
+    }
+
+    /// Appends a source PNG icon (for example a hand-tuned `16×16` or `32×32` variant).
+    pub fn add_icon_png(mut self, png_bytes: Vec<u8>) -> PackageSpec {
+        self.icon_pngs.push(png_bytes);
+        self
+    }
+
+    /// Returns `true` if at least one source PNG icon has been configured.
+    pub fn has_icon(&self) -> bool {
+        self.icon_png.is_some() || !self.icon_pngs.is_empty()
     }
 
     /// Sets macOS `.dmg` format options.
@@ -1136,7 +1171,13 @@ fn maybe_mark_executable(_path: &Path, _format: PackageFormat) {}
 
 /// Scales a picture to a square of `size` pixels. One that is not square keeps its shape, with
 /// transparent borders.
-#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+#[cfg(any(
+    feature = "deb",
+    feature = "rpm",
+    feature = "appimage",
+    feature = "dmg",
+    feature = "msi"
+))]
 fn fit_square(src: &image::Image, size: u32) -> image::Image {
     let (w, h) = src.dimensions();
     let long = w.max(h).max(1) as u64;
@@ -1155,13 +1196,142 @@ fn fit_square(src: &image::Image, size: u32) -> image::Image {
     square
 }
 
-#[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
-pub(crate) fn resize_png_icon(png_bytes: &[u8], size: u32) -> Result<Vec<u8>> {
-    let img = image::Image::from_memory(png_bytes)
-        .map_err(|e| PackageError::InvalidBinary(format!("failed to decode PNG icon: {e}")))?;
-    fit_square(&img, size)
-        .encode(image::ImageFormat::Png)
-        .map_err(|e| PackageError::Format(format!("failed to encode resized PNG: {e}")))
+#[cfg(any(
+    feature = "deb",
+    feature = "rpm",
+    feature = "appimage",
+    feature = "dmg",
+    feature = "msi"
+))]
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+#[cfg(any(
+    feature = "deb",
+    feature = "rpm",
+    feature = "appimage",
+    feature = "dmg",
+    feature = "msi"
+))]
+struct DecodedIcon<'a> {
+    raw: &'a [u8],
+    img: image::Image,
+    max_dim: u32,
+    exact_square: Option<u32>,
+}
+
+/// Decoded multi-resolution PNG icon set that selects exact-size matches verbatim and downscales
+/// missing target sizes from the nearest larger input.
+#[cfg(any(
+    feature = "deb",
+    feature = "rpm",
+    feature = "appimage",
+    feature = "dmg",
+    feature = "msi"
+))]
+pub(crate) struct IconSet<'a> {
+    items: Vec<DecodedIcon<'a>>,
+}
+
+#[cfg(any(
+    feature = "deb",
+    feature = "rpm",
+    feature = "appimage",
+    feature = "dmg",
+    feature = "msi"
+))]
+impl<'a> IconSet<'a> {
+    pub(crate) fn from_spec(spec: &'a PackageSpec) -> Result<Option<IconSet<'a>>> {
+        let mut sources: Vec<&'a [u8]> = Vec::new();
+        if let Some(ref png) = spec.icon_png {
+            sources.push(png.as_slice());
+        }
+        for png in &spec.icon_pngs {
+            sources.push(png.as_slice());
+        }
+        if sources.is_empty() {
+            return Ok(None);
+        }
+
+        let mut items = Vec::with_capacity(sources.len());
+        let mut seen_squares: Vec<u32> = Vec::new();
+        for raw in sources {
+            if !raw.starts_with(&PNG_SIGNATURE) {
+                return Err(PackageError::InvalidBinary(
+                    "icon must be a valid PNG image".to_string(),
+                ));
+            }
+            let img = image::Image::from_memory(raw).map_err(|e| {
+                PackageError::InvalidBinary(format!("failed to decode PNG icon: {e}"))
+            })?;
+            let (w, h) = img.dimensions();
+            if w == 0 || h == 0 {
+                return Err(PackageError::InvalidBinary(
+                    "PNG icon has zero width or height".to_string(),
+                ));
+            }
+            let exact_square = if w == h {
+                if seen_squares.contains(&w) {
+                    return Err(PackageError::InvalidSpec(
+                        format!(
+                        "duplicate icon size {w}x{w}"
+                    ),
+                    ));
+                }
+                seen_squares.push(w);
+                Some(w)
+            } else {
+                None
+            };
+            items.push(DecodedIcon {
+                raw,
+                img,
+                max_dim: w.max(h),
+                exact_square,
+            });
+        }
+
+        Ok(Some(IconSet { items }))
+    }
+
+    /// Returns PNG bytes for a `size×size` icon. Exact square matches are returned verbatim;
+    /// otherwise the smallest source with `max(w, h) >= size` (or the largest available source)
+    /// is fitted to `size×size`.
+    pub(crate) fn render_png(&self, size: u32) -> Result<Vec<u8>> {
+        if let Some(exact) = self.items.iter().find(|it| it.exact_square == Some(size)) {
+            return Ok(exact.raw.to_vec());
+        }
+
+        let chosen = self
+            .items
+            .iter()
+            .filter(|it| it.max_dim >= size)
+            .min_by_key(|it| it.max_dim)
+            .or_else(|| self.items.iter().max_by_key(|it| it.max_dim))
+            .expect("IconSet is non-empty");
+
+        fit_square(&chosen.img, size)
+            .encode(image::ImageFormat::Png)
+            .map_err(|e| PackageError::Format(format!("failed to encode resized PNG: {e}")))
+    }
+
+    /// Returns the sorted Freedesktop `hicolor` icon sizes to install for Linux packages.
+    ///
+    /// Always includes `256`, plus any standard `hicolor` sizes (`16`, `32`, `48`, `64`, `128`,
+    /// `512`) explicitly supplied as exact square icons.
+    #[cfg(any(feature = "deb", feature = "rpm"))]
+    pub(crate) fn hicolor_sizes(&self) -> Vec<u32> {
+        const STANDARD: [u32; 7] = [16, 32, 48, 64, 128, 256, 512];
+        let mut sizes: Vec<u32> = vec![256];
+        for it in &self.items {
+            if let Some(sz) = it.exact_square {
+                if STANDARD.contains(&sz) && !sizes.contains(&sz) {
+                    sizes.push(sz);
+                }
+            }
+        }
+        sizes.sort();
+        sizes
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1619,14 +1789,115 @@ mod tests {
         assert_eq!(quote_exec("50%"), "\"50%%\"");
     }
 
-    #[cfg(any(feature = "deb", feature = "rpm", feature = "appimage"))]
+    #[cfg(any(
+        feature = "deb",
+        feature = "rpm",
+        feature = "appimage",
+        feature = "dmg",
+        feature = "msi"
+    ))]
     #[test]
     fn a_tall_icon_keeps_its_shape() {
         let img = image::Image::from_rgba_fill(32, 64, image::ColorType::Rgb8, [9, 8, 7, 255]);
         let png = img.encode(image::ImageFormat::Png).unwrap();
-        let icon = image::Image::from_memory(&resize_png_icon(&png, 16).unwrap()).unwrap();
+        let spec = PackageSpec::new("app", "1.0.0", vec![1]).with_icon_png(png);
+        let set = IconSet::from_spec(&spec).unwrap().unwrap();
+        let icon = image::Image::from_memory(&set.render_png(16).unwrap()).unwrap();
         assert_eq!(icon.dimensions(), (16, 16));
         assert_eq!(icon.get_pixel_rgba(1, 8)[3], 0);
         assert_eq!(icon.get_pixel_rgba(8, 8), [9, 8, 7, 255]);
+    }
+
+    #[cfg(any(
+        feature = "deb",
+        feature = "rpm",
+        feature = "appimage",
+        feature = "dmg",
+        feature = "msi"
+    ))]
+    #[test]
+    fn non_png_icon_is_rejected() {
+        let spec = PackageSpec::new("app", "1.0.0", vec![1]).with_icon_png(b"not a png".to_vec());
+        let err = IconSet::from_spec(&spec)
+            .err()
+            .expect("non-PNG input must be rejected");
+        assert!(err.to_string().contains("valid PNG"));
+    }
+
+    #[cfg(any(
+        feature = "deb",
+        feature = "rpm",
+        feature = "appimage",
+        feature = "dmg",
+        feature = "msi"
+    ))]
+    #[test]
+    fn multi_size_icon_set_picks_exact_and_nearest_larger() {
+        let png16 =
+            image::Image::from_rgba_fill(16, 16, image::ColorType::Rgba8, [220, 20, 20, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let png32 =
+            image::Image::from_rgba_fill(32, 32, image::ColorType::Rgba8, [20, 200, 40, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let png128 =
+            image::Image::from_rgba_fill(128, 128, image::ColorType::Rgba8, [30, 80, 230, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+
+        let spec = PackageSpec::new("app", "1.0.0", vec![1])
+            .add_icon_png(png16.clone())
+            .add_icon_png(png32.clone())
+            .add_icon_png(png128.clone());
+        let set = IconSet::from_spec(&spec).unwrap().unwrap();
+
+        // Exact matches are returned verbatim without re-encoding.
+        assert_eq!(set.render_png(16).unwrap(), png16);
+        assert_eq!(set.render_png(32).unwrap(), png32);
+        assert_eq!(set.render_png(128).unwrap(), png128);
+
+        // 24px falls back to nearest larger source (32px green), 64px to 128px blue,
+        // and 256px (above max source) scales from the largest source (128px blue).
+        let img24 = image::Image::from_memory(&set.render_png(24).unwrap()).unwrap();
+        assert_eq!(img24.dimensions(), (24, 24));
+        assert_eq!(img24.get_pixel_rgba(12, 12), [20, 200, 40, 255]);
+
+        let img64 = image::Image::from_memory(&set.render_png(64).unwrap()).unwrap();
+        assert_eq!(img64.dimensions(), (64, 64));
+        assert_eq!(img64.get_pixel_rgba(32, 32), [30, 80, 230, 255]);
+
+        let img256 = image::Image::from_memory(&set.render_png(256).unwrap()).unwrap();
+        assert_eq!(img256.dimensions(), (256, 256));
+        assert_eq!(img256.get_pixel_rgba(128, 128), [30, 80, 230, 255]);
+
+        #[cfg(any(feature = "deb", feature = "rpm"))]
+        assert_eq!(set.hicolor_sizes(), vec![16, 32, 128, 256]);
+    }
+
+    #[cfg(any(
+        feature = "deb",
+        feature = "rpm",
+        feature = "appimage",
+        feature = "dmg",
+        feature = "msi"
+    ))]
+    #[test]
+    fn duplicate_square_icon_sizes_are_rejected() {
+        let png32_a =
+            image::Image::from_rgba_fill(32, 32, image::ColorType::Rgba8, [10, 20, 30, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let png32_b =
+            image::Image::from_rgba_fill(32, 32, image::ColorType::Rgba8, [40, 50, 60, 255])
+                .encode(image::ImageFormat::Png)
+                .unwrap();
+        let spec = PackageSpec::new("app", "1.0.0", vec![1])
+            .with_icon_png(png32_a)
+            .add_icon_png(png32_b);
+        let err = IconSet::from_spec(&spec)
+            .err()
+            .expect("duplicate size must fail");
+        assert!(err.to_string().contains("duplicate icon size 32x32"));
     }
 }

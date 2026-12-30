@@ -39,8 +39,8 @@ pub fn build_appimage_squashfs(spec: &PackageSpec) -> Result<Vec<u8>> {
     sq.add_file(&format!("{pkg_id}.desktop"), 0o644, desktop.into_bytes())
         .map_err(|e| PackageError::Format(e.to_string()))?;
 
-    if let Some(ref icon_png) = spec.icon_png {
-        let png256 = crate::spec::resize_png_icon(icon_png, 256)?;
+    if let Some(ref icon_set) = crate::spec::IconSet::from_spec(spec)? {
+        let png256 = icon_set.render_png(256)?;
         let icon_name = format!("{pkg_id}.png");
         sq.add_file(&icon_name, 0o644, png256)
             .map_err(|e| PackageError::Format(e.to_string()))?;
