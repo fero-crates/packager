@@ -1,13 +1,13 @@
-//! Pure-Fero cross-platform application packager supporting Windows (`.msi`), macOS (`.dmg`),
-//! and Linux (`.deb`, `.rpm`, `.AppImage`).
+//! Pure-Fero cross-platform application packager supporting Windows (`.msi`, `.zip`), macOS
+//! (`.dmg`, `.zip`), and Linux (`.deb`, `.rpm`, `.AppImage`, `.zip`).
 //!
-//! Each installer format is built strictly from pure-Fero ecosystem crates (`ar`, `tar`, `cpio`,
-//! `cfb`, `cab`, `squashfs`, `hfsplus`, `udif`, `ico`, `icns`, `macho-sign`, `pe-res`) with zero
-//! external packaging tool dependencies.
+//! Each package format is built strictly from pure-Fero ecosystem crates (`ar`, `tar`, `cpio`,
+//! `cfb`, `cab`, `squashfs`, `hfsplus`, `udif`, `zip`, `ico`, `icns`, `macho-sign`, `pe-res`) with
+//! zero external packaging tool dependencies.
 //!
 //! # Features
 //!
-//! All five installer features (`deb`, `rpm`, `dmg`, `appimage`, `msi`) are enabled by default
+//! All six package features (`deb`, `rpm`, `dmg`, `appimage`, `msi`, `zip`) are enabled by default
 //! and are strictly additive. Disabling any feature omits its backend crates while keeping every
 //! [`PackageFormat`] enum variant intact (calling [`Packager::build`] on a disabled format returns
 //! [`PackageError::UnsupportedFormat`]).
@@ -37,7 +37,11 @@
 #![deny(missing_docs)]
 
 mod error;
+#[cfg(any(feature = "dmg", feature = "zip"))]
+mod macos_bundle;
 mod spec;
+#[cfg(any(feature = "msi", feature = "zip"))]
+mod win_icon;
 
 #[cfg(feature = "appimage")]
 pub mod appimage;
@@ -49,11 +53,13 @@ pub mod dmg;
 pub mod msi;
 #[cfg(feature = "rpm")]
 pub mod rpm;
+#[cfg(feature = "zip")]
+pub mod zip;
 
 pub use error::{PackageError, Result};
 pub use spec::{
     AppImageOptions, DebOptions, DmgOptions, LocalizedMetadata, MsiOptions, PackageArtifact,
-    PackageFormat, PackageSpec, ResourceFile, RpmOptions, TargetArch, TargetOs,
+    PackageFormat, PackageSpec, ResourceFile, RpmOptions, TargetArch, TargetOs, ZipOptions,
 };
 
 /// Commonly used types for building installer packages.
@@ -61,15 +67,15 @@ pub mod prelude {
     pub use crate::{
         AppImageOptions, DebOptions, DmgOptions, LocalizedMetadata, MsiOptions, PackageArtifact,
         PackageError, PackageFormat, PackageSpec, Packager, ResourceFile, Result, RpmOptions,
-        TargetArch, TargetOs,
+        TargetArch, TargetOs, ZipOptions,
     };
 }
 
-/// High-level entry point for building one or more installer formats from a [`PackageSpec`].
+/// High-level entry point for building one or more package formats from a [`PackageSpec`].
 pub struct Packager;
 
 impl Packager {
-    /// Builds a single installer artifact for the requested [`PackageFormat`].
+    /// Builds a single package artifact for the requested [`PackageFormat`].
     ///
     /// # Errors
     ///
@@ -82,10 +88,11 @@ impl Packager {
             PackageFormat::Dmg => build_dmg_dispatch(spec),
             PackageFormat::AppImage => build_appimage_dispatch(spec),
             PackageFormat::Msi => build_msi_dispatch(spec),
+            PackageFormat::Zip => build_zip_dispatch(spec),
         }
     }
 
-    /// Builds multiple installer formats in order from the same [`PackageSpec`].
+    /// Builds multiple package formats in order from the same [`PackageSpec`].
     pub fn build_all(
         spec: &PackageSpec,
         formats: &[PackageFormat],
@@ -146,4 +153,14 @@ fn build_msi_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
 #[cfg(not(feature = "msi"))]
 fn build_msi_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
     Err(PackageError::UnsupportedFormat("msi".to_string()))
+}
+
+#[cfg(feature = "zip")]
+fn build_zip_dispatch(spec: &PackageSpec) -> Result<PackageArtifact> {
+    zip::build_zip(spec)
+}
+
+#[cfg(not(feature = "zip"))]
+fn build_zip_dispatch(_spec: &PackageSpec) -> Result<PackageArtifact> {
+    Err(PackageError::UnsupportedFormat("zip".to_string()))
 }

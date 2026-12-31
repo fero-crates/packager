@@ -1,0 +1,142 @@
+//! Pure-Fero cross-platform portable `.zip` archive builder.
+//!
+//! Produces ready-to-run ("unzip and play") archives tailored to `spec.target_os`:
+//!
+//! - **macOS (`TargetOs::MacOs`)**:
+//!   - `gui = true`: places a complete, ad-hoc signed `<DisplayName>.app/` bundle directly at the
+//!     archive root (including `Info.plist`, `.icns`, `.lproj` localizations,
+//!     `Contents/Resources/`, and `Contents/_CodeSignature/CodeResources`). Supports
+//!     `TargetArch::Universal`.
+//!   - `gui = false`: wraps an ad-hoc signed executable (`0o755`) and sibling resources in a
+//!     top-level directory.
+//! - **Windows (`TargetOs::Windows`)**:
+//!   - Wraps `<binary>.exe` (with `.ico` icon embedded into its PE `.rsrc` section when icons are
+//!     configured) and sibling resources in a top-level directory.
+//! - **Linux (`TargetOs::Linux`)**:
+//!   - Wraps `<binary>` (preserving Unix `0o755` permissions) and sibling resources in a top-level
+//!     directory.
+
+use zip::ZipWriter;
+
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch, TargetOs,
+    macos_bundle,
+    spec::{sanitize_filename, sanitize_zip_component},
+    win_icon,
+};
+
+/// Builds a portable `.zip` archive from `spec` tailored to `spec.target_os`.
+///
+/// # Errors
+///
+/// Returns [`PackageError::InvalidSpec`] if `spec` fails validation or uses
+/// [`TargetArch::Universal`] for a non-macOS target, [`PackageError::InvalidBinary`] if Mach-O
+/// signing or PE icon embedding fails, or [`PackageError::Format`] if ZIP encoding fails.
+pub fn build_zip(spec: &PackageSpec) -> Result<PackageArtifact> {
+    spec.validate()?;
+    if spec.arch == TargetArch::Universal && spec.target_os != TargetOs::MacOs {
+        return Err(PackageError::InvalidSpec(
+            "TargetArch::Universal is only supported for macOS packages".to_string(),
+        ));
+    }
+
+    let prefix = resolve_prefix(spec);
+    let mut writer = ZipWriter::new();
+
+    match spec.target_os {
+        TargetOs::MacOs => {
+            if spec.gui {
+                let app_name = format!("{}.app", sanitize_zip_component(&spec.display_name, &spec.package_name));
+                let files = macos_bundle::build_gui_bundle_files(spec, |p| p.to_string())?;
+                for f in files {
+                    let entry = format!("{prefix}{app_name}/{}", f.rel_path);
+                    writer
+                        .add_file_with_mode(&entry, &f.data, f.mode)
+                        .map_err(|e| PackageError::Format(e.to_string()))?;
+                }
+            } else {
+                let binary_bytes = macos_bundle::sign_standalone_macho(spec)?;
+                write_flat_layout(&mut writer, &prefix, &spec.binary_name, &binary_bytes, spec)?;
+            }
+        }
+        TargetOs::Windows => {
+            let ico = win_icon::build_ico_bytes(spec)?;
+            let exe_bytes = win_icon::prepare_windows_exe(spec, ico.as_deref())?;
+            let exe_name = win_icon::windows_exe_name(&spec.binary_name);
+            write_flat_layout(&mut writer, &prefix, &exe_name, &exe_bytes, spec)?;
+        }
+        TargetOs::Linux => {
+            write_flat_layout(
+                &mut writer,
+                &prefix,
+                &spec.binary_name,
+                &spec.binary_data,
+                spec,
+            )?;
+        }
+    }
+
+    Ok(PackageArtifact {
+        format: PackageFormat::Zip,
+        filename: spec.artifact_filename(PackageFormat::Zip),
+        bytes: writer.finish(),
+    })
+}
+
+fn resolve_prefix(spec: &PackageSpec) -> String {
+    if let Some(ref custom) = spec.zip.root_dir {
+        if custom.is_empty() {
+            return String::new();
+        }
+        return format!("{custom}/");
+    }
+    if spec.target_os == TargetOs::MacOs && spec.gui {
+        return String::new();
+    }
+    if spec.gui {
+        let dir = sanitize_zip_component(&spec.display_name, &spec.package_name);
+        return format!("{dir}/");
+    }
+    let base = sanitize_filename(&spec.package_name);
+    let version = spec.safe_version();
+    format!(
+        "{base}-{version}-{}-{}/",
+        spec.target_os.as_str(),
+        spec.arch.as_str()
+    )
+}
+
+fn write_flat_layout(
+    writer: &mut ZipWriter,
+    prefix: &str,
+    exe_name: &str,
+    exe_bytes: &[u8],
+    spec: &PackageSpec,
+) -> Result<()> {
+    let exe_entry = format!("{prefix}{exe_name}");
+    writer
+        .add_file_with_mode(&exe_entry, exe_bytes, 0o755)
+        .map_err(|e| PackageError::Format(e.to_string()))?;
+
+    // Deduplicate resources (last wins) and emit in deterministic sorted order.
+    let mut resources: Vec<(&str, u32, &[u8])> = spec
+        .resources
+        .iter()
+        .map(|r| (r.rel_path.as_str(), r.mode, r.data.as_slice()))
+        .collect();
+    resources.sort_by(|a, b| a.0.cmp(b.0));
+    let paths: Vec<&str> = resources.iter().map(|r| r.0).collect();
+    let mut idx = 0;
+    resources.retain(|r| {
+        idx += 1;
+        paths.get(idx) != Some(&r.0)
+    });
+
+    for (rel, mode, data) in resources {
+        let entry = format!("{prefix}{rel}");
+        writer
+            .add_file_with_mode(&entry, data, mode)
+            .map_err(|e| PackageError::Format(e.to_string()))?;
+    }
+    Ok(())
+}

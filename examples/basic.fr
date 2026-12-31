@@ -26,6 +26,7 @@ fn main() {
         PackageFormat::Rpm,
         PackageFormat::Dmg,
         PackageFormat::Msi,
+        PackageFormat::Zip,
     ];
     for fmt in formats {
         match Packager::build(&spec, fmt) {

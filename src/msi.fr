@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use cab::{CabCompression, CabWriter};
 use cfb::CfbWriter;
 use crypto::sha1::{Digest, Sha1};
-use ico::{IcoEntry, IcoImage};
-use pe_res::PeImage;
 
-use crate::{PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch};
+use crate::{
+    PackageArtifact, PackageError, PackageFormat, PackageSpec, Result, TargetArch, win_icon,
+};
 
 const MSI_CLSID: [u8; 16] = [
     0x84, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -31,43 +31,13 @@ pub fn build_msi(spec: &PackageSpec) -> Result<PackageArtifact> {
     spec.validate()?;
     if spec.arch == TargetArch::Universal {
         return Err(PackageError::InvalidSpec(
-            "TargetArch::Universal is only supported for macOS DMG packages".to_string(),
+            "TargetArch::Universal is only supported for macOS packages".to_string(),
         ));
     }
 
-    let mut exe_bytes = spec.binary_data.clone();
-    let ico_bytes = match crate::spec::IconSet::from_spec(spec)? {
-        Some(ref icon_set) => {
-            let sizes: [u32; 4] = [16, 32, 48, 256];
-            let mut entries: Vec<IcoEntry> = Vec::with_capacity(sizes.len());
-            for &sz in &sizes {
-                entries.push(IcoEntry {
-                    width: sz,
-                    height: sz,
-                    bit_count: 32,
-                    data: icon_set.render_png(sz)?,
-                });
-            }
-            Some(
-                IcoImage::from_entries(entries)
-                    .and_then(|img| img.encode())
-                    .map_err(|e| PackageError::Format(e.to_string()))?,
-            )
-        }
-        None => None,
-    };
-    if PeImage::is_pe(&exe_bytes) {
-        if let Some(ref ico) = ico_bytes {
-            exe_bytes = PeImage::embed_icon(&exe_bytes, ico)
-                .map_err(|e| PackageError::InvalidBinary(e.to_string()))?;
-        }
-    }
-
-    let exe_name = if spec.binary_name.to_ascii_lowercase().ends_with(".exe") {
-        spec.binary_name.clone()
-    } else {
-        format!("{}.exe", spec.binary_name)
-    };
+    let ico_bytes = win_icon::build_ico_bytes(spec)?;
+    let exe_bytes = win_icon::prepare_windows_exe(spec, ico_bytes.as_deref())?;
+    let exe_name = win_icon::windows_exe_name(&spec.binary_name);
 
     let upgrade_code = spec
         .msi
@@ -1196,7 +1166,7 @@ mod tests {
         let bytes = build_msi(&multi_spec).unwrap().bytes;
         let archive = CfbArchive::parse(&bytes).unwrap();
         let ico_bytes = stream(&archive, "Icon.AppIcon.ico", false);
-        let parsed = IcoImage::parse(&ico_bytes).unwrap();
+        let parsed = ico::IcoImage::parse(&ico_bytes).unwrap();
         let entries = parsed.entries();
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].width, 16);

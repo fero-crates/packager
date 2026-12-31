@@ -1,0 +1,53 @@
+//! Shared Windows `.ico` generation and PE `.rsrc` icon embedding helpers used by both `.msi`
+//! and Windows `.zip` formats.
+
+use ico::{IcoEntry, IcoImage};
+use pe_res::PeImage;
+
+use crate::{PackageError, PackageSpec, Result};
+
+/// Builds a multi-size Windows `.ico` payload (16, 32, 48, 256 px) when `spec` has source PNG
+/// icons.
+pub(crate) fn build_ico_bytes(spec: &PackageSpec) -> Result<Option<Vec<u8>>> {
+    match crate::spec::IconSet::from_spec(spec)? {
+        Some(ref icon_set) => {
+            let sizes: [u32; 4] = [16, 32, 48, 256];
+            let mut entries: Vec<IcoEntry> = Vec::with_capacity(sizes.len());
+            for &sz in &sizes {
+                entries.push(IcoEntry {
+                    width: sz,
+                    height: sz,
+                    bit_count: 32,
+                    data: icon_set.render_png(sz)?,
+                });
+            }
+            let ico = IcoImage::from_entries(entries)
+                .and_then(|img| img.encode())
+                .map_err(|e| PackageError::Format(e.to_string()))?;
+            Ok(Some(ico))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Returns `spec.binary_data` with `ico_bytes` embedded into its PE `.rsrc` icon directory when
+/// the input is a valid PE executable.
+pub(crate) fn prepare_windows_exe(spec: &PackageSpec, ico_bytes: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut exe_bytes = spec.binary_data.clone();
+    if PeImage::is_pe(&exe_bytes) {
+        if let Some(ico) = ico_bytes {
+            exe_bytes = PeImage::embed_icon(&exe_bytes, ico)
+                .map_err(|e| PackageError::InvalidBinary(e.to_string()))?;
+        }
+    }
+    Ok(exe_bytes)
+}
+
+/// Ensures the Windows executable filename ends with `.exe`.
+pub(crate) fn windows_exe_name(binary_name: &str) -> String {
+    if binary_name.to_ascii_lowercase().ends_with(".exe") {
+        binary_name.to_string()
+    } else {
+        format!("{binary_name}.exe")
+    }
+}

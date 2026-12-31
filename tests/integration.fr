@@ -25,7 +25,7 @@ fn sample_spec() -> PackageSpec {
         .add_resource("mods/base/lang/en.txt", b"title=Demo App\n".to_vec())
 }
 
-#[cfg(feature = "msi")]
+#[cfg(any(feature = "msi", feature = "zip"))]
 fn minimal_pe64() -> Vec<u8> {
     let mut buf = vec![0u8; 0x600];
     buf[0..2].copy_from_slice(b"MZ");
@@ -200,7 +200,7 @@ fn test_disabled_format_returns_error() {
     assert!(err.to_string().contains("not enabled"));
 }
 
-#[cfg(all(target_os = "macos", feature = "dmg"))]
+#[cfg(all(target_os = "macos", any(feature = "dmg", feature = "zip")))]
 fn run_cmd(program: &str, args: &[&str]) -> std::process::Output {
     let prog = program.to_string();
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -653,4 +653,225 @@ fn multi_size_icons_install_exact_hicolor_variants_in_deb() {
     assert!(data_tar.windows(png16.len()).any(|w| w == png16.as_slice()));
     assert!(data_tar.windows(png32.len()).any(|w| w == png32.as_slice()));
     assert!(data_tar.windows(png512.len()).any(|w| w == png512.as_slice()));
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn test_build_zip_windows_embeds_icon_and_resources() {
+    let mut spec = sample_spec()
+        .with_target_os(TargetOs::Windows)
+        .with_arch(TargetArch::X86_64);
+    spec.binary_data = minimal_pe64();
+    let orig_len = spec.binary_data.len();
+
+    let art = Packager::build(&spec, PackageFormat::Zip).unwrap();
+    assert_eq!(art.format, PackageFormat::Zip);
+    assert_eq!(art.filename, "demo-app-1.2.3-windows-x86_64.zip");
+
+    let archive = zip::ZipArchive::new(&art.bytes).unwrap();
+    let exe_bytes = archive.read_file("Demo App/demo-app.exe").unwrap();
+    assert!(pe_res::PeImage::is_pe(&exe_bytes));
+    assert!(
+        exe_bytes.len() > orig_len,
+        "expected embedded .rsrc icon section to grow minimal PE"
+    );
+    assert_eq!(
+        archive
+            .read_file("Demo App/mods/base/config.txt")
+            .unwrap(),
+        b"difficulty=standard\n"
+    );
+    assert_eq!(
+        archive
+            .read_file("Demo App/mods/base/lang/en.txt")
+            .unwrap(),
+        b"title=Demo App\n"
+    );
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn test_build_zip_linux_preserves_exec_mode_and_root_dir() {
+    let spec = sample_spec()
+        .with_target_os(TargetOs::Linux)
+        .with_arch(TargetArch::X86_64)
+        .add_executable_resource("scripts/run.sh", b"#!/bin/sh\n".to_vec());
+
+    let art = Packager::build(&spec, PackageFormat::Zip).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-linux-x86_64.zip");
+    let archive = zip::ZipArchive::new(&art.bytes).unwrap();
+
+    let bin_entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name() == "Demo App/demo-app")
+        .expect("linux binary entry");
+    assert_eq!(bin_entry.unix_mode(), Some(0o755));
+
+    let script_entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name() == "Demo App/scripts/run.sh")
+        .expect("executable resource entry");
+    assert_eq!(script_entry.unix_mode(), Some(0o755));
+
+    let cfg_entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name() == "Demo App/mods/base/config.txt")
+        .expect("regular resource entry");
+    assert_eq!(cfg_entry.unix_mode(), Some(0o644));
+
+    // CLI defaults to `<pkg>-<ver>-<os>-<arch>/`, while `root_dir = ""` flattens to root.
+    let cli_art = Packager::build(&spec.clone().with_gui(false), PackageFormat::Zip).unwrap();
+    let cli_zip = zip::ZipArchive::new(&cli_art.bytes).unwrap();
+    assert!(
+        cli_zip
+            .read_file("demo-app-1.2.3-linux-x86_64/demo-app")
+            .is_ok()
+    );
+
+    let flat_art = Packager::build(
+        &spec
+            .clone()
+            .with_zip(ZipOptions::default().with_root_dir("")),
+        PackageFormat::Zip,
+    )
+    .unwrap();
+    let flat_zip = zip::ZipArchive::new(&flat_art.bytes).unwrap();
+    assert!(flat_zip.read_file("demo-app").is_ok());
+    assert!(flat_zip.read_file("mods/base/config.txt").is_ok());
+
+    let custom_art = Packager::build(
+        &spec.with_zip(ZipOptions::default().with_root_dir("portable-demo")),
+        PackageFormat::Zip,
+    )
+    .unwrap();
+    let custom_zip = zip::ZipArchive::new(&custom_art.bytes).unwrap();
+    assert!(custom_zip.read_file("portable-demo/demo-app").is_ok());
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn test_build_zip_macos_gui_bundle_and_validation() {
+    let spec = sample_spec()
+        .with_target_os(TargetOs::MacOs)
+        .with_arch(TargetArch::Aarch64)
+        .with_default_locale("en")
+        .with_dmg(DmgOptions::standard().with_copyright("Copyright 2026 Fero"))
+        .with_localization("zh-CN", LocalizedMetadata::new().with_name("示例应用"));
+
+    let art = Packager::build(&spec, PackageFormat::Zip).unwrap();
+    assert_eq!(art.filename, "demo-app-1.2.3-macos-aarch64.zip");
+
+    let archive = zip::ZipArchive::new(&art.bytes).unwrap();
+    let plist = String::from_utf8(
+        archive
+            .read_file("Demo App.app/Contents/Info.plist")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(plist.contains("<string>com.example.demo-app</string>"));
+    assert!(plist.contains("<string>zh-Hans</string>"));
+
+    let bin_entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name() == "Demo App.app/Contents/MacOS/demo-app")
+        .expect("macOS bundle executable");
+    assert_eq!(bin_entry.unix_mode(), Some(0o755));
+
+    let icns = archive
+        .read_file("Demo App.app/Contents/Resources/AppIcon.icns")
+        .unwrap();
+    assert_eq!(&icns[0..4], b"icns");
+    assert_eq!(
+        archive
+            .read_file("Demo App.app/Contents/Resources/mods/base/config.txt")
+            .unwrap(),
+        b"difficulty=standard\n"
+    );
+    let zh = String::from_utf8(
+        archive
+            .read_file("Demo App.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(zh.contains("\"CFBundleDisplayName\" = \"示例应用\";"));
+
+    // Universal arch is rejected on non-macOS ZIPs.
+    let bad_uni = spec
+        .clone()
+        .with_target_os(TargetOs::Linux)
+        .with_arch(TargetArch::Universal);
+    assert!(Packager::build(&bad_uni, PackageFormat::Zip).is_err());
+
+    // Unsafe zip root_dir values are rejected.
+    for bad in ["../escape", "/abs", "a\\b", "foo/", "a//b", "c:dir"] {
+        let bad_spec = spec
+            .clone()
+            .with_zip(ZipOptions::default().with_root_dir(bad));
+        assert!(bad_spec.validate().is_err(), "expected `{bad}` to fail");
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "zip"))]
+#[test]
+fn test_macos_zip_unzip_and_codesign_verify() {
+    let self_exe = std::env::current_exe().unwrap();
+    let self_bytes = std::fs::read(&self_exe).unwrap();
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fero_packager_zip_macos_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let spec = PackageSpec::new("zip-demo", "1.0.0", self_bytes)
+        .with_display_name("Zip Demo")
+        .with_identifier("com.example.zip-demo")
+        .with_gui(true)
+        .with_target_os(TargetOs::MacOs)
+        .with_arch(TargetArch::host())
+        .with_icon_png(sample_png_icon())
+        .with_default_locale("en")
+        .with_localization("zh-CN", LocalizedMetadata::new().with_name("压缩包示例"))
+        .add_resource("mods/base/config.txt", b"zip=ok\n".to_vec());
+
+    let art = Packager::build(&spec, PackageFormat::Zip).unwrap();
+    let zip_path = art.write_to_dir(&tmp_dir).unwrap();
+    let zip_str = zip_path.to_string_lossy().to_string();
+
+    let out_dir = tmp_dir.join("extracted");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_str = out_dir.to_string_lossy().to_string();
+
+    let unzip = run_cmd("/usr/bin/unzip", &["-q", &zip_str, "-d", &out_str]);
+    assert!(
+        unzip.status.success(),
+        "unzip failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&unzip.stdout),
+        String::from_utf8_lossy(&unzip.stderr)
+    );
+
+    let app_path = out_dir.join("Zip Demo.app");
+    let app_str = app_path.to_string_lossy().to_string();
+    assert!(app_path.join("Contents/MacOS/zip-demo").is_file());
+    assert!(app_path.join("Contents/_CodeSignature/CodeResources").is_file());
+    assert_eq!(
+        std::fs::read_to_string(app_path.join("Contents/Resources/mods/base/config.txt")).unwrap(),
+        "zip=ok\n"
+    );
+
+    let cs = run_cmd(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=4", &app_str],
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        cs.status.success(),
+        "unzipped .app codesign --verify --deep --strict failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cs.stdout),
+        String::from_utf8_lossy(&cs.stderr)
+    );
 }

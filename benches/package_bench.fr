@@ -56,3 +56,14 @@ fn package_msi_64k(b: &mut Bencher) {
         black_box(art.bytes.len())
     });
 }
+
+#[cfg(feature = "zip")]
+#[bench]
+fn package_zip_64k(b: &mut Bencher) {
+    let spec = bench_spec();
+    b.set_bytes(spec.binary_data.len() as u64);
+    b.iter(|| {
+        let art = Packager::build(black_box(&spec), PackageFormat::Zip).unwrap();
+        black_box(art.bytes.len())
+    });
+}

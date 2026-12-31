@@ -10,11 +10,11 @@ use crate::{PackageError, Result};
 /// Target operating system for the packaged application.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TargetOs {
-    /// Windows (`msi`).
+    /// Windows (`msi`, `zip`).
     Windows,
-    /// macOS (`dmg`).
+    /// macOS (`dmg`, `zip`).
     MacOs,
-    /// Linux (`deb`, `rpm`, `appimage`).
+    /// Linux (`deb`, `rpm`, `appimage`, `zip`).
     Linux,
 }
 
@@ -56,7 +56,8 @@ pub enum TargetArch {
     X86_64,
     /// 64-bit ARM (`aarch64` / `arm64`).
     Aarch64,
-    /// macOS Universal2 fat binary (`x86_64` + `arm64`, supported by [`PackageFormat::Dmg`]).
+    /// macOS Universal2 fat binary (`x86_64` + `arm64`, supported by macOS [`PackageFormat::Dmg`]
+    /// and [`PackageFormat::Zip`]).
     Universal,
 }
 
@@ -114,7 +115,7 @@ fn host_arch() -> TargetArch {
     TargetArch::X86_64
 }
 
-/// Output installer format supported by [`crate::Packager`].
+/// Output package format supported by [`crate::Packager`].
 ///
 /// All variants are always defined to preserve additive feature unification.
 /// Attempting to build a format whose corresponding feature is disabled returns
@@ -131,10 +132,12 @@ pub enum PackageFormat {
     Rpm,
     /// Linux portable AppImage Type 2 (`.AppImage`).
     AppImage,
+    /// Cross-platform portable ZIP archive (`.zip`), tailored to `PackageSpec::target_os`.
+    Zip,
 }
 
 impl PackageFormat {
-    /// Lowercase canonical format name (`"msi"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`).
+    /// Lowercase canonical format name (`"msi"`, `"dmg"`, `"deb"`, `"rpm"`, `"appimage"`, `"zip"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             PackageFormat::Msi => "msi",
@@ -142,6 +145,7 @@ impl PackageFormat {
             PackageFormat::Deb => "deb",
             PackageFormat::Rpm => "rpm",
             PackageFormat::AppImage => "appimage",
+            PackageFormat::Zip => "zip",
         }
     }
 
@@ -153,16 +157,26 @@ impl PackageFormat {
             PackageFormat::Deb => "deb",
             PackageFormat::Rpm => "rpm",
             PackageFormat::AppImage => "AppImage",
+            PackageFormat::Zip => "zip",
         }
     }
 
-    /// Target OS associated with this installer format.
-    pub fn target_os(&self) -> TargetOs {
+    /// Specific target OS required by this format, or `None` for cross-platform formats
+    /// ([`PackageFormat::Zip`]).
+    pub fn target_os(&self) -> Option<TargetOs> {
         match self {
-            PackageFormat::Msi => TargetOs::Windows,
-            PackageFormat::Dmg => TargetOs::MacOs,
-            PackageFormat::Deb | PackageFormat::Rpm | PackageFormat::AppImage => TargetOs::Linux,
+            PackageFormat::Msi => Some(TargetOs::Windows),
+            PackageFormat::Dmg => Some(TargetOs::MacOs),
+            PackageFormat::Deb | PackageFormat::Rpm | PackageFormat::AppImage => {
+                Some(TargetOs::Linux)
+            }
+            PackageFormat::Zip => None,
         }
+    }
+
+    /// Returns `true` if this format can be built for `os`.
+    pub fn supports_os(&self, os: TargetOs) -> bool {
+        self.target_os().map_or(true, |expected| expected == os)
     }
 
     /// Parses a format name case-insensitively.
@@ -173,9 +187,10 @@ impl PackageFormat {
             "deb" => Ok(PackageFormat::Deb),
             "rpm" => Ok(PackageFormat::Rpm),
             "appimage" => Ok(PackageFormat::AppImage),
+            "zip" => Ok(PackageFormat::Zip),
             other => Err(PackageError::InvalidSpec(
                 format!(
-                "unknown package format `{other}` (expected one of: msi, dmg, deb, rpm, appimage)"
+                "unknown package format `{other}` (expected one of: msi, dmg, deb, rpm, appimage, zip)"
             ),
             )),
         }
@@ -671,6 +686,27 @@ impl AppImageOptions {
     }
 }
 
+/// Optional cross-platform portable `.zip` archive settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZipOptions {
+    /// Optional top-level wrapper directory inside the `.zip` archive.
+    ///
+    /// - `None` (default): macOS GUI apps place `<DisplayName>.app/` directly at the archive root;
+    ///   Windows and Linux GUI apps wrap files in `<DisplayName>/`; CLI apps wrap files in
+    ///   `<package>-<version>-<os>-<arch>/`.
+    /// - `Some("")`: place entries directly at the archive root without a wrapper directory.
+    /// - `Some(dir)`: place all entries under `<dir>/`.
+    pub root_dir: Option<String>,
+}
+
+impl ZipOptions {
+    /// Sets a custom top-level wrapper directory inside the `.zip` archive (pass `""` for none).
+    pub fn with_root_dir(mut self, dir: &str) -> ZipOptions {
+        self.root_dir = Some(dir.to_string());
+        self
+    }
+}
+
 /// Localized desktop and bundle metadata for a single locale.
 ///
 /// Pass instances to [`PackageSpec::with_localization`] to emit localized application
@@ -750,6 +786,8 @@ pub struct PackageSpec {
     /// Linux `.desktop` `Terminal=false`, and Windows MSI shortcut creation; Windows PE
     /// subsystem remains controlled by `#![windows_subsystem]` in source code).
     pub gui: bool,
+    /// Target operating system (used by cross-platform formats such as [`PackageFormat::Zip`]).
+    pub target_os: TargetOs,
     /// Target CPU architecture.
     pub arch: TargetArch,
     /// Executable filename (without `.exe` unless explicitly set).
@@ -776,6 +814,8 @@ pub struct PackageSpec {
     pub rpm: RpmOptions,
     /// Linux AppImage options.
     pub appimage: AppImageOptions,
+    /// Cross-platform portable ZIP options.
+    pub zip: ZipOptions,
 }
 
 impl PackageSpec {
@@ -809,6 +849,7 @@ impl PackageSpec {
             default_locale: None,
             localizations: BTreeMap::new(),
             gui: false,
+            target_os: TargetOs::host(),
             arch: TargetArch::host(),
             binary_data,
             icon_png: None,
@@ -819,6 +860,7 @@ impl PackageSpec {
             deb: DebOptions::default(),
             rpm: RpmOptions::default(),
             appimage: AppImageOptions::default(),
+            zip: ZipOptions::default(),
         }
     }
 
@@ -895,6 +937,13 @@ impl PackageSpec {
         self
     }
 
+    /// Sets the target operating system (used by cross-platform formats such as
+    /// [`PackageFormat::Zip`]).
+    pub fn with_target_os(mut self, target_os: TargetOs) -> PackageSpec {
+        self.target_os = target_os;
+        self
+    }
+
     /// Sets the target CPU architecture.
     pub fn with_arch(mut self, arch: TargetArch) -> PackageSpec {
         self.arch = arch;
@@ -968,6 +1017,12 @@ impl PackageSpec {
     /// Sets Linux `.AppImage` format options.
     pub fn with_appimage(mut self, appimage: AppImageOptions) -> PackageSpec {
         self.appimage = appimage;
+        self
+    }
+
+    /// Sets portable `.zip` format options.
+    pub fn with_zip(mut self, zip: ZipOptions) -> PackageSpec {
+        self.zip = zip;
         self
     }
 
@@ -1077,6 +1132,20 @@ impl PackageSpec {
                 ));
             }
         }
+        if let Some(ref root_dir) = self.zip.root_dir {
+            if !root_dir.is_empty()
+                && (root_dir.starts_with('/')
+                    || root_dir.ends_with('/')
+                    || root_dir.contains(|c: char| c.is_control() || c == '\\' || c == ':')
+                    || root_dir
+                        .split('/')
+                        .any(|part| part.is_empty() || part == "." || part == ".."))
+            {
+                return Err(PackageError::InvalidSpec(
+                    format!("invalid zip root_dir `{}`", root_dir.escape_debug()),
+                ));
+            }
+        }
         for res in &self.resources {
             if res.rel_path.is_empty()
                 || res.rel_path.starts_with('/')
@@ -1092,6 +1161,20 @@ impl PackageSpec {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "zip")]
+    pub(crate) fn safe_version(&self) -> String {
+        self.version
+            .chars()
+            .map(|c| {
+                if is_version_char(c) && c != ':' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
     }
 
     /// Computes a canonical output filename for the given `format`.
@@ -1124,6 +1207,15 @@ impl PackageSpec {
             PackageFormat::Msi => format!("{}-{}-{}.msi", base, version, self.arch.as_str()),
             PackageFormat::AppImage => {
                 format!("{}-{}-{}.AppImage", base, version, self.arch.as_str())
+            }
+            PackageFormat::Zip => {
+                format!(
+                "{}-{}-{}-{}.zip",
+                base,
+                version,
+                self.target_os.as_str(),
+                self.arch.as_str()
+            )
             }
         }
     }
@@ -1176,7 +1268,8 @@ fn maybe_mark_executable(_path: &Path, _format: PackageFormat) {}
     feature = "rpm",
     feature = "appimage",
     feature = "dmg",
-    feature = "msi"
+    feature = "msi",
+    feature = "zip"
 ))]
 fn fit_square(src: &image::Image, size: u32) -> image::Image {
     let (w, h) = src.dimensions();
@@ -1201,7 +1294,8 @@ fn fit_square(src: &image::Image, size: u32) -> image::Image {
     feature = "rpm",
     feature = "appimage",
     feature = "dmg",
-    feature = "msi"
+    feature = "msi",
+    feature = "zip"
 ))]
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -1210,7 +1304,8 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     feature = "rpm",
     feature = "appimage",
     feature = "dmg",
-    feature = "msi"
+    feature = "msi",
+    feature = "zip"
 ))]
 struct DecodedIcon<'a> {
     raw: &'a [u8],
@@ -1226,7 +1321,8 @@ struct DecodedIcon<'a> {
     feature = "rpm",
     feature = "appimage",
     feature = "dmg",
-    feature = "msi"
+    feature = "msi",
+    feature = "zip"
 ))]
 pub(crate) struct IconSet<'a> {
     items: Vec<DecodedIcon<'a>>,
@@ -1237,7 +1333,8 @@ pub(crate) struct IconSet<'a> {
     feature = "rpm",
     feature = "appimage",
     feature = "dmg",
-    feature = "msi"
+    feature = "msi",
+    feature = "zip"
 ))]
 impl<'a> IconSet<'a> {
     pub(crate) fn from_spec(spec: &'a PackageSpec) -> Result<Option<IconSet<'a>>> {
@@ -1415,6 +1512,26 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Sanitizes a human-readable display name for use as a single ZIP path component (preserving
+/// spaces and Unicode while replacing characters unsafe on Windows, macOS, or Linux filesystems).
+#[cfg(feature = "zip")]
+pub(crate) fn sanitize_zip_component(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        sanitize_filename(fallback)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn is_valid_locale_tag(tag: &str) -> bool {
     if tag.is_empty() || tag.len() > 64 {
         return false;
@@ -1446,7 +1563,7 @@ pub(crate) fn is_valid_locale_tag(tag: &str) -> bool {
 /// Converts a BCP-47 or POSIX locale tag into Apple's canonical `.lproj` identifier
 /// (e.g. `"zh-CN"` / `"zh_CN"` / `"zh-Hans-CN"` -> `"zh-Hans"`, `"zh-TW"` -> `"zh-Hant"`,
 /// `"pt_BR"` -> `"pt-BR"`, `"ja"` -> `"ja"`).
-#[cfg(any(feature = "dmg", test))]
+#[cfg(any(feature = "dmg", feature = "zip", test))]
 pub(crate) fn macos_lproj_name(locale: &str) -> String {
     let parts: Vec<&str> = locale
         .split(|c| c == '-' || c == '_')
